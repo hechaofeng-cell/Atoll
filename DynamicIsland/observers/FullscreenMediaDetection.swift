@@ -23,13 +23,11 @@
 import ApplicationServices
 import Darwin
 import Defaults
-import MacroVisionKit
 import SwiftUI
 
 @MainActor
 final class FullscreenMediaDetector: ObservableObject {
     static let shared = FullscreenMediaDetector()
-    private let detector: MacroVisionKit
     @ObservedObject private var musicManager = MusicManager.shared
     @Published private(set) var fullscreenStatus: [String: Bool] = [:]
     /// External fullscreen keeps only the Codex light, independently of media preferences.
@@ -43,8 +41,6 @@ final class FullscreenMediaDetector: ObservableObject {
     private var changeGeneration = 0
 
     private init() {
-        self.detector = MacroVisionKit.shared
-        detector.configuration.includeSystemApps = true
         setupNotificationObservers()
         updateFullScreenStatus()
         // Chrome can finish its fullscreen animation after the Space notification.
@@ -94,25 +90,22 @@ final class FullscreenMediaDetector: ObservableObject {
         }
         isVerificationInFlight = true
         let generation = changeGeneration
-        let spaceScreens = FullscreenDisplaySpaces.currentFullscreenScreens() ?? []
-        let apps = detector.detectFullscreenApps(debug: false)
-        let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
-        let candidates = apps.map { app in
-            FullscreenWindowVerifier.Candidate(
-                processID: app.processId, bundleIdentifier: app.bundleIdentifier,
-                screenName: app.screen.localizedName,
-                quartzFrame: CGRect(x: app.windowFrame.minX,
-                                    y: mainDisplayHeight - app.windowFrame.maxY,
-                                    width: app.windowFrame.width, height: app.windowFrame.height))
+        // AppKit screen objects stay on the main thread; only values cross queues.
+        let screens = NSScreen.screens.compactMap { screen -> FullscreenWindowScanner.Screen? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            let insets = screen.safeAreaInsets
+            let frame = screen.frame
+            return .init(id: number.uint32Value, name: screen.localizedName, frame: frame,
+                         safeFrame: CGRect(x: frame.minX + insets.left, y: frame.minY + insets.bottom,
+                                           width: frame.width - insets.left - insets.right,
+                                           height: frame.height - insets.top - insets.bottom))
         }
-        let names = NSScreen.screens.map { $0.localizedName }
-        let externalDisplayNames = Set(NSScreen.screens.compactMap { screen -> String? in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  CGDisplayIsBuiltin(CGDirectDisplayID(number.uint32Value)) == 0 else { return nil }
-            return screen.localizedName
-        })
+        let names = screens.map(\.name)
         let accessibilityTrusted = AXIsProcessTrusted()
         verificationQueue.async { [weak self] in
+            let spaceScreens = FullscreenDisplaySpaces.currentFullscreenScreens(screens: screens) ?? []
+            let candidates = FullscreenWindowScanner.scan(screens: screens)
+            let externalDisplayNames = Set(screens.filter { CGDisplayIsBuiltin($0.id) == 0 }.map(\.name))
             let nativeApps = FullscreenWindowVerifier.nativeCandidates(
                 candidates, spaceScreens: spaceScreens, accessibilityTrusted: accessibilityTrusted)
             Task { @MainActor [weak self] in
@@ -182,7 +175,16 @@ enum FullscreenDisplaySpaces {
     private typealias Connection = @convention(c) () -> UInt32
     private typealias CopySpaces = @convention(c) (UInt32) -> Unmanaged<CFArray>?
 
+    @MainActor
     static func currentFullscreenScreens() -> Set<String>? {
+        let screens = NSScreen.screens.compactMap { screen -> FullscreenWindowScanner.Screen? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            return .init(id: number.uint32Value, name: screen.localizedName, frame: screen.frame, safeFrame: screen.frame)
+        }
+        return currentFullscreenScreens(screens: screens)
+    }
+
+    static func currentFullscreenScreens(screens: [FullscreenWindowScanner.Screen]) -> Set<String>? {
         guard let library,
               let connectionSymbol = dlsym(library, "CGSMainConnectionID"),
               let spacesSymbol = dlsym(library, "CGSCopyManagedDisplaySpaces") else { return nil }
@@ -196,12 +198,10 @@ enum FullscreenDisplaySpaces {
               }) else { return nil }
         var displayNames: [String: String] = [:]
         var primaryName: String?
-        for screen in NSScreen.screens {
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
-            let display = CGDirectDisplayID(number.uint32Value)
-            if display == CGMainDisplayID() { primaryName = screen.localizedName }
-            if let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() {
-                displayNames[CFUUIDCreateString(nil, uuid) as String] = screen.localizedName
+        for screen in screens {
+            if screen.id == CGMainDisplayID() { primaryName = screen.name }
+            if let uuid = CGDisplayCreateUUIDFromDisplayID(screen.id)?.takeRetainedValue() {
+                displayNames[CFUUIDCreateString(nil, uuid) as String] = screen.name
             }
         }
         return fullscreenScreens(rows: rows, displayNames: displayNames, primaryName: primaryName)

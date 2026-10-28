@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -79,5 +80,43 @@ enum FullscreenWindowVerifier {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
         return value as? T
+    }
+}
+
+/// Matches the previous MacroVisionKit geometry rules using immutable screen snapshots.
+enum FullscreenWindowScanner {
+    struct Screen: Sendable {
+        let id: CGDirectDisplayID
+        let name: String
+        let frame: CGRect
+        let safeFrame: CGRect
+    }
+
+    static func scan(screens: [Screen]) -> [FullscreenWindowVerifier.Candidate] {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        return windows.compactMap { window in
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"],
+                  width >= 0, height >= 0,
+                  let alpha = window[kCGWindowAlpha as String] as? CGFloat, alpha > 0 else { return nil }
+            let frame = CGRect(x: x, y: y, width: width, height: height)
+            guard let screen = matchingScreen(quartzFrame: frame, screens: screens, mainDisplayHeight: mainHeight),
+                  let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier != "com.apple.dock" else { return nil }
+            return .init(processID: pid, bundleIdentifier: app.bundleIdentifier, screenName: screen.name, quartzFrame: frame)
+        }
+    }
+
+    static func matchingScreen(quartzFrame: CGRect, screens: [Screen], mainDisplayHeight: CGFloat) -> Screen? {
+        let frame = CGRect(x: quartzFrame.minX, y: mainDisplayHeight - quartzFrame.maxY,
+                           width: quartzFrame.width, height: quartzFrame.height)
+        guard let screen = screens.first(where: { $0.frame.contains(frame) }) else { return nil }
+        let safe = screen.safeFrame
+        guard abs(frame.width - safe.width) < safe.width * 0.02,
+              abs(frame.height - safe.height) < safe.height * 0.02,
+              abs(frame.minX - safe.minX) < 5,
+              abs(frame.minY - safe.minY) < 5 else { return nil }
+        return screen
     }
 }

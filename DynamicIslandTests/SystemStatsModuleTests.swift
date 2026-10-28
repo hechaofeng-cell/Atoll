@@ -4,6 +4,23 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    func testFullscreenWindowScanPreservesNotchInsetsAndExternalCoordinates() {
+        let screens = [
+            FullscreenWindowScanner.Screen(id: 1, name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1500, height: 1000),
+                                           safeFrame: CGRect(x: 0, y: 0, width: 1500, height: 970)),
+            FullscreenWindowScanner.Screen(id: 2, name: "Left", frame: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+                                           safeFrame: CGRect(x: -1920, y: 0, width: 1920, height: 1080))
+        ]
+        XCTAssertEqual(FullscreenWindowScanner.matchingScreen(quartzFrame: CGRect(x: 0, y: 30, width: 1500, height: 970),
+                                                               screens: screens, mainDisplayHeight: 1000)?.name, "Built-in")
+        XCTAssertEqual(FullscreenWindowScanner.matchingScreen(quartzFrame: CGRect(x: -1920, y: -80, width: 1920, height: 1080),
+                                                               screens: screens, mainDisplayHeight: 1000)?.name, "Left")
+        XCTAssertNil(FullscreenWindowScanner.matchingScreen(quartzFrame: CGRect(x: 0, y: 100, width: 1200, height: 800),
+                                                            screens: screens, mainDisplayHeight: 1000))
+        XCTAssertNil(FullscreenWindowScanner.matchingScreen(quartzFrame: CGRect(x: 5, y: 30, width: 1495, height: 970),
+                                                            screens: screens, mainDisplayHeight: 1000))
+    }
+
     func testSiriWindowDetectionKeepsOwnerAndHeightRules() {
         let owner = kCGWindowOwnerName as String
         let bounds = kCGWindowBounds as String
