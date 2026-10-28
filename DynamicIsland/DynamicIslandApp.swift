@@ -279,6 +279,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        WindowSwitcherManager.shared.stop()
         let userInfo: [String: Any] = [
             AtollDistributedNotifications.UserInfoKey.sourcePID: NSNumber(value: ProcessInfo.processInfo.processIdentifier)
         ]
@@ -409,7 +410,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         -> NSWindow
     {
         // Use the current required size instead of always using openNotchSize
-        let baseSize = calculateRequiredNotchSize()
+        let baseSize = calculateRequiredNotchSize(for: viewModel)
         let requiredSize = adjustedSizeForScreen(baseSize, screen: screen)
         let roundedWidth = requiredSize.width.rounded()
         let roundedHeight = requiredSize.height.rounded()
@@ -468,15 +469,47 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Calculate required size based on current state
         let requiredSize = calculateRequiredNotchSize()
         let animateResize = shouldAnimateResize(for: requiredSize)
-        resizeWindows(to: requiredSize, animated: animateResize, force: false)
+        resizeWindows(to: requiredSize, animated: animateResize, force: false, perScreen: true)
     }
 
     private func updateWindowSizeForTabSwitch() {
         let requiredSize = calculateRequiredNotchSize()
-        resizeWindows(to: requiredSize, animated: false, force: true)
+        resizeWindows(to: requiredSize, animated: false, force: true, perScreen: true)
     }
     
-    private func calculateRequiredNotchSize() -> CGSize {
+    private func calculateRequiredNotchSize(for viewModel: DynamicIslandViewModel? = nil) -> CGSize {
+        let vm = viewModel ?? self.vm
+        if vm.isExternalFullscreen {
+            return CodexTaskIndicatorLayout.fullscreenSurfaceSize
+        }
+        let visible = vm.notchState == .closed
+            && Defaults[.showCodexTaskIndicator]
+            && CodexTaskObserver.shared.isIndicatorVisible
+            && !vm.hideOnClosed
+            && !LockScreenManager.shared.isLocked
+        var contentSize = calculateBaseRequiredNotchSize(for: vm)
+        let statsScreenName = vm.screen ?? coordinator.selectedScreen
+        if StatsCompactSummaryLayout.showsSummary(
+            isBuiltIn: !StatsCompactSummaryLayout.isExternalScreen(named: statsScreenName),
+            isClosed: vm.notchState == .closed,
+            enabled: Defaults[.enableStatsFeature] && Defaults[.showCollapsedStats],
+            hasActiveMedia: closedMusicPairingEligibleForSizing(for: vm)) {
+            let summaryWidth = StatsCompactSummaryLayout.surfaceWidth
+            contentSize.width = max(contentSize.width, summaryWidth)
+        }
+        let screen = NSScreen.screens.first { $0.localizedName == statsScreenName }
+        let number = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        let isBuiltIn = number.map { CGDisplayIsBuiltin(CGDirectDisplayID($0.uint32Value)) != 0 } ?? false
+        return CodexTaskIndicatorLayout.reservedSize(from: contentSize, isVisible: visible, isBuiltIn: isBuiltIn)
+    }
+
+    func updateFullscreenPresentation(for viewModel: DynamicIslandViewModel) {
+        ensureWindowSize(calculateRequiredNotchSize(for: viewModel), animated: false,
+                         force: true, sourceViewModel: viewModel)
+    }
+
+    private func calculateBaseRequiredNotchSize(for viewModel: DynamicIslandViewModel) -> CGSize {
+        let vm = viewModel
         if NetworkConnectivityHUDMetrics.isPresented(
             state: networkConnectivityManager.hudState,
             notchState: vm.notchState,
@@ -517,7 +550,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return CGSize(width: inlineSneakPeekWidth, height: vm.effectiveClosedNotchHeight)
         }
 
-        if let recordingHUDSize = recordingHUDLayoutForSizing().size(
+        if let recordingHUDSize = recordingHUDLayoutForSizing(for: vm).size(
             closedNotchSize: vm.closedNotchSize,
             effectiveClosedNotchHeight: vm.effectiveClosedNotchHeight
         ) {
@@ -567,6 +600,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Use a consistent height for different view types
         if coordinator.currentView == .timer {
             baseSize.height = 250 // Extra space for timer presets
+        } else if coordinator.currentView == .llmUsage {
+            baseSize = codexUsageAdjustedNotchSize(from: baseSize, isUsageTabActive: true)
         } else if coordinator.currentView == .notes {
             let preferredHeight = coordinator.notesLayoutState.preferredHeight
             baseSize.height = max(baseSize.height, preferredHeight)
@@ -597,14 +632,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return result
     }
 
-    private func recordingHUDLayoutForSizing() -> RecordingHUDLayout {
-        makeRecordingHUDLayout(
+    private func recordingHUDLayoutForSizing(for viewModel: DynamicIslandViewModel? = nil) -> RecordingHUDLayout {
+        let vm = viewModel ?? self.vm
+        return makeRecordingHUDLayout(
             notchState: vm.notchState,
             screenRecordingDetectionEnabled: Defaults[.enableScreenRecordingDetection],
             showRecordingIndicator: Defaults[.showRecordingIndicator],
             hideOnClosed: vm.hideOnClosed,
             isRecording: ScreenRecordingManager.shared.isRecording,
-            closedMusicPairingEligible: closedMusicPairingEligibleForSizing(),
+            closedMusicPairingEligible: closedMusicPairingEligibleForSizing(for: vm),
             recordingControlMode: Defaults[.recordingControlMode],
             canStopFromHUD: ScreenRecordingManager.shared.shouldShowStopControlsInHUD,
             enableMinimalisticUI: Defaults[.enableMinimalisticUI],
@@ -614,7 +650,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func closedMusicPairingEligibleForSizing() -> Bool {
+    private func closedMusicPairingEligibleForSizing(for viewModel: DynamicIslandViewModel? = nil) -> Bool {
+        let vm = viewModel ?? self.vm
         let musicManager = MusicManager.shared
         let hasMusicMetadata = !musicManager.songTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !musicManager.artistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -643,16 +680,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return adjusted
     }
 
-    func ensureWindowSize(_ size: CGSize, animated: Bool, force: Bool = false) {
-        resizeWindows(to: size, animated: animated, force: force)
+    func ensureWindowSize(_ size: CGSize, animated: Bool, force: Bool = false, sourceViewModel: DynamicIslandViewModel? = nil) {
+        resizeWindows(to: size, animated: animated, force: force, sourceViewModel: sourceViewModel)
     }
 
-    private func resizeWindows(to size: CGSize, animated: Bool, force: Bool) {
+    private func resizeWindows(to size: CGSize, animated: Bool, force: Bool, perScreen: Bool = false, sourceViewModel: DynamicIslandViewModel? = nil) {
         guard size.width > 0, size.height > 0 else { return }
 
         if Defaults[.showOnAllDisplays] {
             for (screen, window) in windows {
-                let screenSize = adjustedSizeForScreen(size, screen: screen)
+                // Each hosted view can be open, closed or hidden independently.
+                let contentSize: CGSize
+                if let sourceViewModel, viewModels[screen] === sourceViewModel {
+                    // An opening view supplies its destination size before
+                    // publishing .open. Preserve that transition on this screen.
+                    contentSize = size
+                } else if perScreen || sourceViewModel != nil {
+                    contentSize = calculateRequiredNotchSize(for: viewModels[screen])
+                } else {
+                    contentSize = size
+                }
+                let screenSize = adjustedSizeForScreen(contentSize, screen: screen)
                 if force || window.frame.size != screenSize {
                     resizeWindow(window, on: screen, to: screenSize, animated: animated)
                 }
@@ -694,6 +742,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        WindowSwitcherManager.shared.start()
         let userInfo: [String: Any] = [
             AtollDistributedNotifications.UserInfoKey.sourcePID: NSNumber(value: ProcessInfo.processInfo.processIdentifier)
         ]
@@ -806,6 +855,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }.store(in: &cancellables)
 
+        CodexTaskObserver.shared.$isTaskRunning
+            .combineLatest(CodexTaskObserver.shared.$isCompletionFlashing)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.updateWindowSizeIfNeeded() }
+            }
+            .store(in: &cancellables)
+
+        Defaults.publisher(.showCollapsedStats, options: [])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateWindowSizeIfNeeded() }
+            .store(in: &cancellables)
+
+        Defaults.publisher(.showCodexTaskIndicator, options: [])
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateWindowSizeIfNeeded() }
+            .store(in: &cancellables)
+
         networkConnectivityManager.$hudState
             .removeDuplicates()
             .sink { [weak self] _ in
@@ -857,6 +923,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)
         
+        Defaults.publisher(.showSensorsGraph, options: []).sink { [weak self] _ in
+            self?.debouncedUpdateWindowSize()
+        }.store(in: &cancellables)
+        Defaults.publisher(.showBatteryGraph, options: []).sink { [weak self] _ in
+            self?.debouncedUpdateWindowSize()
+        }.store(in: &cancellables)
+        Defaults.publisher(.showBluetoothGraph, options: []).sink { [weak self] _ in
+            self?.debouncedUpdateWindowSize()
+        }.store(in: &cancellables)
+        Defaults.publisher(.showClockGraph, options: []).sink { [weak self] _ in
+            self?.debouncedUpdateWindowSize()
+        }.store(in: &cancellables)
         Defaults.publisher(.showDiskGraph, options: []).sink { [weak self] _ in
             self?.debouncedUpdateWindowSize()
         }.store(in: &cancellables)

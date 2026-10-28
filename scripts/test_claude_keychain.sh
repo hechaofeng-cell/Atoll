@@ -14,6 +14,7 @@ test_dir="$(mktemp -d "${TMPDIR:-/tmp}/atoll-keychain-test.XXXXXX")"
 trap 'rm -rf "$test_dir"' EXIT
 cd "$repo_root"
 
-swiftc DynamicIsland/managers/LLMUsage/Quota/KeychainReader.swift \
+swiftc DynamicIsland/helpers/SubprocessInputWriter.swift \
+    DynamicIsland/managers/LLMUsage/Quota/KeychainReader.swift \
     tests/test_claude_keychain.swift -o "$test_dir/test_claude_keychain"
 "$test_dir/test_claude_keychain"

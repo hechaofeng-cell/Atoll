@@ -1,0 +1,319 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import Atoll
+
+final class SystemStatsModuleTests: XCTestCase {
+    func testFullscreenVerificationQueriesEachAppOnceAcrossDisplays() {
+        let builtIn = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let external = CGRect(x: 1512, y: -100, width: 2560, height: 1440)
+        let other = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let candidates = [
+            FullscreenWindowVerifier.Candidate(processID: 123, bundleIdentifier: "browser", screenName: "Retina", quartzFrame: builtIn),
+            FullscreenWindowVerifier.Candidate(processID: 123, bundleIdentifier: "browser", screenName: "External", quartzFrame: external),
+            FullscreenWindowVerifier.Candidate(processID: 123, bundleIdentifier: "browser", screenName: "Other", quartzFrame: other)
+        ]
+        var requests = 0
+        let verified = FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: true) { pid, frames in
+            requests += 1
+            XCTAssertEqual(pid, 123)
+            XCTAssertEqual(frames.count, 3)
+            return [builtIn, external]
+        }
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(verified.map(\.screenName), ["Retina", "External"])
+    }
+
+    func testSpaceConfirmedFullscreenAvoidsAXAndKeepsFinderExcluded() {
+        let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let candidates = [
+            FullscreenWindowVerifier.Candidate(processID: 10, bundleIdentifier: "player", screenName: "External", quartzFrame: frame),
+            FullscreenWindowVerifier.Candidate(processID: 11, bundleIdentifier: "com.apple.finder", screenName: "Retina", quartzFrame: frame)
+        ]
+        let verified = FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: ["External", "Retina"], accessibilityTrusted: true) { _, _ in
+            XCTFail("The active fullscreen Space already confirms this display.")
+            return []
+        }
+        XCTAssertEqual(verified.map(\.screenName), ["External"])
+        XCTAssertEqual(verified.first?.bundleIdentifier, "player")
+    }
+
+    func testFullscreenWithoutAXPermissionPreservesFrameBasedFallback() {
+        let candidates = [FullscreenWindowVerifier.Candidate(processID: 10, bundleIdentifier: "player", screenName: "Retina", quartzFrame: .zero)]
+        let verified = FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: false) { _, _ in
+            XCTFail("No AX calls should be made without permission.")
+            return []
+        }
+        XCTAssertEqual(verified.map(\.screenName), ["Retina"])
+    }
+
+    func testBrowserFullscreenIsDetectedBeforeSpaceAnimationFinishes() {
+        let frame = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let candidates = [FullscreenWindowVerifier.Candidate(processID: 10, bundleIdentifier: "browser", screenName: "External", quartzFrame: frame)]
+        let verified = FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: true) { _, _ in [frame] }
+        XCTAssertEqual(verified.map(\.screenName), ["External"])
+    }
+
+    func testMaximizedWindowAndFullscreenOnAnotherDisplayDoNotConfirmCandidate() {
+        let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let candidates = [FullscreenWindowVerifier.Candidate(processID: 10, bundleIdentifier: "browser", screenName: "Retina", quartzFrame: frame)]
+        XCTAssertTrue(FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: true) { _, _ in [] }.isEmpty)
+        XCTAssertTrue(FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: true) { _, _ in
+            [frame.offsetBy(dx: 1920, dy: 0)]
+        }.isEmpty)
+    }
+
+    func testFullscreenFrameToleranceRemainsThreePoints() {
+        let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let candidates = [FullscreenWindowVerifier.Candidate(processID: 10, bundleIdentifier: "player", screenName: "External", quartzFrame: frame)]
+        let near = FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: true) { _, _ in
+            [CGRect(x: 3, y: -3, width: 1917, height: 1083)]
+        }
+        XCTAssertEqual(near.count, 1)
+        let far = FullscreenWindowVerifier.nativeCandidates(candidates, spaceScreens: [], accessibilityTrusted: true) { _, _ in
+            [frame.offsetBy(dx: 4, dy: 0)]
+        }
+        XCTAssertTrue(far.isEmpty)
+    }
+
+    func testFullscreenUsesActiveSpaceOnTheCorrectDisplay() {
+        let rows: [[String: Any]] = [
+            ["Display Identifier": "external", "Current Space": ["type": 4], "Spaces": [["type": 0], ["type": 4]]],
+            ["Display Identifier": "built-in", "Current Space": ["type": 0], "Spaces": [["type": 0], ["type": 4]]]
+        ]
+        XCTAssertEqual(FullscreenDisplaySpaces.fullscreenScreens(rows: rows,
+            displayNames: ["external": "LECOO", "built-in": "Retina"], primaryName: "LECOO"), ["LECOO"])
+    }
+
+    func testLeavingFullscreenDoesNotKeepAnInactiveFullscreenWindowHidden() {
+        let desktop: [[String: Any]] = [["Display Identifier": "external", "Current Space": ["type": 0],
+                                        "Spaces": [["type": 4], ["type": 0]]]]
+        XCTAssertTrue(FullscreenDisplaySpaces.fullscreenScreens(rows: desktop,
+            displayNames: ["external": "LECOO"], primaryName: "LECOO").isEmpty)
+    }
+
+    func testFullscreenSupportsPrimaryAliasAndIgnoresDisconnectedDisplays() {
+        let rows: [[String: Any]] = [
+            ["Display Identifier": "Main", "Current Space": ["type": 4]],
+            ["Display Identifier": "unplugged", "Current Space": ["type": 4]]
+        ]
+        XCTAssertEqual(FullscreenDisplaySpaces.fullscreenScreens(rows: rows,
+            displayNames: [:], primaryName: "LECOO"), ["LECOO"])
+    }
+
+    @MainActor
+    func testExternalFullscreenClosesPanelAndRestoresOpeningAfterExit() {
+        let external = DynamicIslandViewModel(screen: "Test External")
+        let builtIn = DynamicIslandViewModel(screen: "Test Built-in")
+        defer { external.destroy(); builtIn.destroy() }
+        external.open()
+        builtIn.open()
+        XCTAssertEqual(external.notchState, .open)
+        external.applyFullscreenPresentation(.init(hide: true, external: true))
+        XCTAssertTrue(external.isExternalFullscreen)
+        XCTAssertTrue(external.hideOnClosed)
+        XCTAssertEqual(external.notchState, .closed)
+        external.open()
+        XCTAssertEqual(external.notchState, .closed, "Hover and shortcuts must not reveal the panel in fullscreen.")
+        XCTAssertFalse(builtIn.isExternalFullscreen)
+        XCTAssertEqual(builtIn.notchState, .open, "Another display must retain its own presentation.")
+        external.applyFullscreenPresentation(.init(hide: false, external: false))
+        external.open()
+        XCTAssertEqual(external.notchState, .open)
+    }
+
+    func testSummaryOnlyAppearsOnClosedExternalDisplays() {
+        XCTAssertTrue(StatsCompactSummaryLayout.showsSummary(isBuiltIn: false, isClosed: true, enabled: true))
+        XCTAssertFalse(StatsCompactSummaryLayout.showsSummary(isBuiltIn: true, isClosed: true, enabled: true))
+        XCTAssertFalse(StatsCompactSummaryLayout.showsSummary(isBuiltIn: false, isClosed: false, enabled: true))
+        XCTAssertFalse(StatsCompactSummaryLayout.showsSummary(isBuiltIn: nil, isClosed: true, enabled: true))
+        XCTAssertFalse(StatsCompactSummaryLayout.showsSummary(isBuiltIn: false, isClosed: true, enabled: false))
+    }
+
+    func testPlaybackKeepsOriginalLiveActivityOnBothDisplays() {
+        XCTAssertFalse(StatsCompactSummaryLayout.showsSummary(isBuiltIn: false, isClosed: true, enabled: true, hasActiveMedia: true))
+        XCTAssertFalse(StatsCompactSummaryLayout.showsSummary(isBuiltIn: true, isClosed: true, enabled: true, hasActiveMedia: true))
+        XCTAssertTrue(StatsCompactSummaryLayout.showsSummary(isBuiltIn: false, isClosed: true, enabled: true, hasActiveMedia: false))
+    }
+
+    @MainActor
+    func testMusicSpectrumFollowsPlaybackAndWindowLifecycle() throws {
+        let spectrum = AudioSpectrum(frame: NSRect(x: 0, y: 0, width: 24, height: 14))
+        spectrum.setPlaying(false)
+        let window = NSWindow(contentRect: spectrum.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = spectrum
+        let bars = try XCTUnwrap(spectrum.layer?.sublayers)
+        XCTAssertFalse(bars.isEmpty)
+        XCTAssertTrue(bars.allSatisfy { $0.animation(forKey: "scaleY") == nil })
+        spectrum.setPlaying(true)
+        XCTAssertTrue(bars.allSatisfy { $0.animation(forKey: "scaleY") != nil })
+        let firstCurve = try XCTUnwrap(bars.first?.animation(forKey: "scaleY") as? CAKeyframeAnimation)
+        spectrum.setPlaying(true) // SwiftUI telemetry refreshes must not restart the curve.
+        let refreshedCurve = try XCTUnwrap(bars.first?.animation(forKey: "scaleY") as? CAKeyframeAnimation)
+        XCTAssertEqual(firstCurve.values as? [CGFloat], refreshedCurve.values as? [CGFloat])
+        spectrum.setPlaying(false)
+        XCTAssertTrue(bars.allSatisfy { $0.animation(forKey: "scaleY") == nil })
+        XCTAssertTrue(bars.allSatisfy { abs($0.transform.m22 - 0.35) < 0.001 })
+        window.contentView = nil
+        XCTAssertTrue(bars.allSatisfy { ($0.animationKeys() ?? []).isEmpty })
+        spectrum.setPlaying(true)
+        XCTAssertTrue(bars.allSatisfy { ($0.animationKeys() ?? []).isEmpty }, "Hidden visualizers must not animate.")
+        window.contentView = spectrum
+        XCTAssertTrue(bars.allSatisfy { $0.animation(forKey: "scaleY") != nil }, "Reopening the notch must restore playback motion.")
+    }
+
+    func testBuiltInCodexDotDoesNotWidenOrClipTheNotch() {
+        for width: CGFloat in [179, 230, 300] {
+            let base = CGSize(width: width, height: 32)
+            XCTAssertEqual(CodexTaskIndicatorLayout.reservedSize(from: base, isVisible: true, isBuiltIn: true), base)
+            let leftEdge = CodexTaskIndicatorLayout.detachedBadgeOffset(surfaceWidth: width)
+                - CodexTaskIndicatorLayout.detachedBadgeSize / 2
+            XCTAssertGreaterThanOrEqual(leftEdge, width / 2 + 4)
+        }
+        XCTAssertEqual(CodexTaskIndicatorLayout.idleSurfaceWidth(physicalWidth: 179, fallbackWidth: 230), 183)
+        XCTAssertEqual(CodexTaskIndicatorLayout.idleSurfaceWidth(physicalWidth: 0, fallbackWidth: 230), 230)
+    }
+
+    func testListeningModeRequiresExplicitCurrentValue() {
+        XCTAssertEqual(AirPodsListeningMode.from("LsnM ANC" as Any), .noiseCancellation)
+        XCTAssertEqual(AirPodsListeningMode.from("activeNoiseControlMode = 2" as Any), .transparency)
+        XCTAssertEqual(AirPodsListeningMode.from(userInfo: ["noiseControlMode": 1]), .noiseCancellation)
+        XCTAssertNil(AirPodsListeningMode.from("supported modes: noise cancellation, transparency" as Any))
+        XCTAssertNil(AirPodsListeningMode.from("Bluetooth performance changed" as Any))
+        XCTAssertNil(AirPodsListeningMode.from(userInfo: ["capabilities": "Transparency NoiseCancellation"]))
+        XCTAssertNil(AirPodsListeningMode.from(userInfo: ["conversationAwareness": true]))
+    }
+
+    @MainActor
+    func testStoppingDiscardsPendingTelemetry() async throws {
+        let manager = StatsManager.shared
+        manager.startMonitoring()
+        manager.stopMonitoring()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(manager.isMonitoring)
+        XCTAssertTrue(manager.hardware.sensors.isEmpty)
+        XCTAssertNil(manager.hardware.battery)
+        XCTAssertNil(manager.networkProcesses)
+        XCTAssertNil(manager.diskProcesses)
+    }
+
+    @MainActor
+    func testCollapsedSummaryMonitoringPolicy() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain); StatsManager.shared.stopMonitoring() }
+        var arguments = previous
+        arguments["enableStatsFeature"] = true
+        arguments["showCollapsedStats"] = true
+        arguments["statsStopWhenNotchCloses"] = true
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        let manager = StatsManager.shared
+        manager.updateMonitoringState(notchIsOpen: false, currentView: "other")
+        XCTAssertTrue(manager.isMonitoring, "The collapsed summary needs live telemetry even with the close timeout enabled.")
+        arguments["enableStatsFeature"] = false
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        manager.updateMonitoringState(notchIsOpen: false, currentView: "other")
+        XCTAssertFalse(manager.isMonitoring, "Disabling Stats must stop background sampling.")
+        arguments["enableStatsFeature"] = true
+        arguments["showCollapsedStats"] = false
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        manager.startMonitoring()
+        manager.updateMonitoringState(notchIsOpen: false, currentView: "other")
+        manager.setCompactDetailsVisible(true)
+        try await Task.sleep(for: .milliseconds(3200))
+        XCTAssertTrue(manager.isMonitoring, "An open detail panel must keep sampling past a pending close timeout.")
+        manager.setCompactDetailsVisible(false)
+        try await Task.sleep(for: .milliseconds(3200))
+        XCTAssertFalse(manager.isMonitoring, "Dismissing details must restore the close timeout.")
+    }
+
+    @MainActor
+    func testModuleViewsRenderWithRealHardware() async throws {
+        let defaults = UserDefaults.standard
+        let previousArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var activeArguments = previousArguments
+        activeArguments["enableStatsFeature"] = true
+        activeArguments["showCollapsedStats"] = false
+        activeArguments["statsUpdateInterval"] = 1.0
+        activeArguments["showNetworkGraph"] = false
+        activeArguments["showDiskGraph"] = false
+        defaults.setVolatileDomain(activeArguments, forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(previousArguments, forName: UserDefaults.argumentDomain) }
+        let manager = StatsManager.shared
+        manager.startMonitoring()
+        manager.setCompactDetailsVisible(true)
+        defer { manager.stopMonitoring() }
+        for _ in 0..<16 {
+            if manager.networkProcesses?.isEmpty == false && manager.diskProcesses?.isEmpty == false { break }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        XCTAssertFalse(manager.getProcessesRankedByMemory().isEmpty)
+        XCTAssertFalse(manager.diskProcesses?.isEmpty ?? true)
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/stats-previews", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func render<V: View>(_ view: V, name: String, width: CGFloat = 430, height: CGFloat = StatsPanelLayout.height, scheme: ColorScheme = .dark) throws {
+            let host = NSHostingView(rootView: view.preferredColorScheme(scheme))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(png.count, 3000)
+            try png.write(to: directory.appendingPathComponent(name + ".png"))
+            window.close()
+        }
+        for module in SystemStatsModule.allCases {
+            try render(SystemStatsModulePopover(module: module), name: module.rawValue)
+        }
+        for type in [ProcessRankingType.cpu, .memory, .gpu, .network, .disk] {
+            try render(RankedProcessPopover(rankingType: type), name: "details-" + type.icon)
+        }
+        try render(RankedProcessPopover(rankingType: .memory), name: "memory-light", scheme: .light)
+        let summaryWidth = StatsCompactSummaryLayout.surfaceWidth
+        XCTAssertLessThan(summaryWidth, 340, "External summaries must not reserve a camera lane.")
+        try render(StatsCompactSummary(height: 34)
+            .environmentObject(DynamicIslandViewModel())
+            .padding(.horizontal, StatsCompactSummaryLayout.horizontalPadding).background(.black),
+            name: "collapsed-summary", width: summaryWidth, height: 34)
+        if let builtIn = NSScreen.screens.first(where: { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayIsBuiltin(CGDirectDisplayID(number.uint32Value)) != 0
+        }) {
+            let music = MusicManager.shared
+            let wasPlaying = music.isPlaying
+            let wasIdle = music.isPlayerIdle
+            defer { music.isPlaying = wasPlaying; music.isPlayerIdle = wasIdle }
+            music.isPlaying = false
+            music.isPlayerIdle = true
+            let model = DynamicIslandViewModel(screen: builtIn.localizedName)
+            try render(ContentView().environmentObject(model).environmentObject(WebcamManager.shared),
+                       name: "built-in-actual-closed", width: 640, height: 64)
+        }
+        try render(StatsCard(title: String(localized: "Top Processes")) {
+            ProcessIOList(processes: manager.networkProcesses, incomingLabel: String(localized: "Download"), outgoingLabel: String(localized: "Upload"))
+        }.padding(16), name: "network-processes", height: 440)
+        try render(StatsCard(title: String(localized: "Top Processes")) {
+            ProcessIOList(processes: manager.diskProcesses, incomingLabel: String(localized: "Read"), outgoingLabel: String(localized: "Write"))
+        }.padding(16), name: "disk-processes", height: 440)
+        let health = DiskSMARTCollector().collect()
+        try render(ScrollView { DiskHealthStatsView(readings: health).padding(16) }, name: "disk-health")
+        // Process-local overrides exercise all nine cards without writing user preferences.
+        let oldArguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        var arguments = oldArguments
+        for key in ["showCpuGraph", "showMemoryGraph", "showGpuGraph", "showNetworkGraph", "showDiskGraph",
+                    "showSensorsGraph", "showBatteryGraph", "showBluetoothGraph", "showClockGraph"] {
+            arguments[key] = true
+        }
+        UserDefaults.standard.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        defer { UserDefaults.standard.setVolatileDomain(oldArguments, forName: UserDefaults.argumentDomain) }
+        XCTAssertEqual(NotchStatsView().availableGraphs.count, 9)
+        try render(NotchStatsView().statsGridLayout.padding(12).background(Color.black), name: "all-cards", width: 640, height: 384)
+
+    }
+}

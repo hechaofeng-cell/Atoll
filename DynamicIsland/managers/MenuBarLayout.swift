@@ -54,9 +54,17 @@ final class MenuBarLayout: ObservableObject {
         contentWidth: CGFloat,
         screenFrame: CGRect,
         menusRightEdge: CGFloat,
-        gap: CGFloat
+        gap: CGFloat,
+        preservesPhysicalNotch: Bool = false
     ) -> CGFloat {
-        guard contentWidth > 0 else { return 0 }
+        // The frontmost app's menu bar may be on another display. In particular,
+        // a display left of the primary has negative x coordinates; using the
+        // primary menu's positive edge would push its content out of the window.
+        guard contentWidth > 0,
+              !preservesPhysicalNotch,
+              menusRightEdge >= screenFrame.minX,
+              menusRightEdge <= screenFrame.maxX else { return 0 }
+        // Media wings straddle the camera housing and cannot move with menus.
         let contentLeftEdge = screenFrame.midX - contentWidth / 2
         let overlap = (menusRightEdge + gap) - contentLeftEdge
         guard overlap > 0 else { return 0 }

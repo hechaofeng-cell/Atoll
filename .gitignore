@@ -142,8 +142,10 @@ PrivateWorks
 !tests/test_privacy_configuration.py
 !tests/test_timer_lifecycle.py
 *.sh
+!tests/test_hardware_stats.sh
 comparison_report.json
 *.txt
+!DynamicIsland/Resources/Licenses/Stats-MIT.txt
 ANIMATION_DEBUG_GUIDE.md
 MIGRATION_SUMMARY.md
 ONBOARDING_ENHANCEMENT.md

@@ -74,6 +74,12 @@ var openNotchSize: CGSize {
     return .init(width: width, height: 200)
 }
 
+/// Shared by the SwiftUI surface, opening animation and backing NSWindow.
+func codexUsageAdjustedNotchSize(from size: CGSize, isUsageTabActive: Bool) -> CGSize {
+    guard isUsageTabActive, Defaults[.enableCodexProvider] else { return size }
+    return CGSize(width: size.width, height: max(size.height, 400))
+}
+
 /// Maximum notch width based on the current screen's point width.
 /// Prevents the notch from extending beyond the screen on scaled displays.
 func maxAllowedNotchWidth(for screenName: String? = nil) -> CGFloat {
@@ -293,13 +299,7 @@ func statsAdjustedNotchSize(
         return baseSize
     }
 
-    let enabledGraphsCount = [
-        Defaults[.showCpuGraph],
-        Defaults[.showMemoryGraph],
-        Defaults[.showGpuGraph],
-        Defaults[.showNetworkGraph],
-        Defaults[.showDiskGraph]
-    ].filter { $0 }.count
+    let enabledGraphsCount = enabledSystemStatsCardCount()
 
     guard enabledGraphsCount >= 4 else {
         return baseSize
@@ -311,7 +311,7 @@ func statsAdjustedNotchSize(
     }
 
     var adjustedSize = baseSize
-    let extraHeight = (statsSecondRowContentHeight + statsGridSpacingHeight) * clampedProgress
+    let extraHeight = CGFloat(max(systemStatsRowCount(for: enabledGraphsCount) - 1, 0)) * (statsSecondRowContentHeight + statsGridSpacingHeight) * clampedProgress
     adjustedSize.height += extraHeight
     return adjustedSize
 }
@@ -438,4 +438,14 @@ func getClosedNotchSize(screen: String? = nil) -> CGSize {
     }
 
     return .init(width: notchWidth, height: notchHeight)
+}
+
+func enabledSystemStatsCardCount() -> Int {
+    [Defaults[.showCpuGraph], Defaults[.showMemoryGraph], Defaults[.showGpuGraph],
+     Defaults[.showNetworkGraph], Defaults[.showDiskGraph], Defaults[.showSensorsGraph],
+     Defaults[.showBatteryGraph], Defaults[.showBluetoothGraph], Defaults[.showClockGraph]].filter { $0 }.count
+}
+
+func systemStatsRowCount(for count: Int) -> Int {
+    count == 0 ? 0 : (count + 2) / 3
 }

@@ -264,25 +264,11 @@ private final class GPUInfoCollector {
     }
 }
 
-struct GPUBreakdown: Equatable {
-    let render: Double
-    let compute: Double
-    let video: Double
-    let other: Double
-    
-    static let zero = GPUBreakdown(render: 0, compute: 0, video: 0, other: 0)
-    
-    var totalUsage: Double {
-        render + compute + video + other
-    }
-}
-
 struct GPUMetricsSnapshot {
     let usage: Double
-    let breakdown: GPUBreakdown
     let devices: [GPUDeviceMetrics]
 
-    static let zero = GPUMetricsSnapshot(usage: 0, breakdown: .zero, devices: [])
+    static let zero = GPUMetricsSnapshot(usage: 0, devices: [])
 }
 
 enum NetworkInterfaceType: String {
@@ -394,12 +380,26 @@ class StatsManager: ObservableObject {
     @Published private(set) var cpuTemperature: CPUTemperatureMetrics = CPUTemperatureMetrics(celsius: nil)
     @Published private(set) var cpuFrequency: CPUFrequencyMetrics?
     @Published private(set) var memoryBreakdown: MemoryBreakdown = .zero
-    @Published private(set) var gpuBreakdown: GPUBreakdown = .zero
     @Published private(set) var gpuDevices: [GPUDeviceMetrics] = []
     @Published private(set) var networkTotals: NetworkTotals = .zero
     @Published private(set) var diskTotals: DiskTotals = .zero
     @Published private(set) var networkInterfaces: [NetworkInterfaceMetrics] = []
     @Published private(set) var diskDevices: [DiskDeviceMetrics] = []
+    @Published private(set) var hardware = HardwareStatsSnapshot()
+    @Published private(set) var temperatureHistory: [Double] = []
+    @Published private(set) var batteryHistory: [Double] = []
+    @Published private(set) var networkLink = NetworkLinkDetails()
+    @Published private(set) var networkProcesses: [ProcessIOStats]?
+    @Published private(set) var diskHealth: [DiskHealthStats] = []
+    @Published private(set) var diskProcesses: [ProcessIOStats]?
+    private let processIOCollector = ProcessIOStatsCollector()
+    private let processIOQueue = DispatchQueue(label: "com.atoll.stats.processio", qos: .utility)
+    private var processIORefreshInFlight = false
+    private var lastProcessIORefresh = Date.distantPast
+    private let hardwareCollector = HardwareStatsCollector()
+    private let hardwareQueue = DispatchQueue(label: "com.atoll.stats.hardware", qos: .utility)
+    private var hardwareRefreshInFlight = false
+    private var monitoringGeneration = UUID()
     
     // Historical data for graphs (last 30 data points)
     @Published var cpuHistory: [Double] = []
@@ -435,11 +435,13 @@ class StatsManager: ObservableObject {
     }()
     
     // Smart monitoring state
+    private var compactDetailsVisible = false
     private var shouldMonitorForStats: Bool = false
     private var lastNotchState: String = "closed"
     private var lastCurrentView: String = "other"
     
     // Network monitoring state
+    private var latestNetworkCounters: [String: InterfaceByteCounters] = [:]
     private var previousNetworkStats: (bytesIn: UInt64, bytesOut: UInt64) = (0, 0)
     private var previousTimestamp: Date = Date()
     
@@ -469,13 +471,13 @@ class StatsManager: ObservableObject {
     // MARK: - Initialization
     private init() {
         // Initialize with empty history
-        cpuHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        memoryHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        gpuHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        networkDownloadHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        networkUploadHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        diskReadHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        diskWriteHistory = Array(repeating: 0.0, count: maxHistoryPoints)
+        cpuHistory = []
+        memoryHistory = []
+        gpuHistory = []
+        networkDownloadHistory = []
+        networkUploadHistory = []
+        diskReadHistory = []
+        diskWriteHistory = []
         
         // Initialize baseline network stats
         let initialStats = getNetworkStats()
@@ -493,7 +495,7 @@ class StatsManager: ObservableObject {
         Defaults.publisher(.statsStopWhenNotchCloses, options: []).sink { [weak self] change in
             guard let self else { return }
 
-            if change.newValue {
+            if change.newValue && !Defaults[.showCollapsedStats] {
                 if self.isMonitoring && self.lastNotchState == "closed" {
                     self.scheduleDelayedStop(after: self.notchCloseStopDelay)
                 }
@@ -514,8 +516,6 @@ class StatsManager: ObservableObject {
     func updateMonitoringState(notchIsOpen: Bool, currentView: String) {
         let notchState = notchIsOpen ? "open" : "closed"
         
-        // Only react to actual state changes
-        guard notchState != lastNotchState || currentView != lastCurrentView else { return }
         
         lastNotchState = notchState
         lastCurrentView = currentView
@@ -527,6 +527,11 @@ class StatsManager: ObservableObject {
         // Determine if we should be monitoring
         shouldMonitorForStats = notchIsOpen && (currentView == "stats")
         
+        guard Defaults[.enableStatsFeature] else { stopMonitoring(); return }
+        if Defaults[.showCollapsedStats] || compactDetailsVisible {
+            startMonitoring()
+            return
+        }
         if shouldMonitorForStats {
             // Start monitoring after 3.5 seconds (when notch is open and stats tab is active)
             delayedStartTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
@@ -547,6 +552,21 @@ class StatsManager: ObservableObject {
         }
     }
     
+    @MainActor
+    func setCompactDetailsVisible(_ visible: Bool) {
+        compactDetailsVisible = visible
+        if visible {
+            delayedStopTimer?.invalidate()
+            delayedStopTimer = nil
+        }
+        if visible && isMonitoring {
+            refreshProcessStatsIfNeeded()
+            refreshProcessIOStats()
+        } else if !visible && isMonitoring {
+            updateMonitoringState(notchIsOpen: lastNotchState == "open", currentView: lastCurrentView)
+        }
+    }
+
     // MARK: - Public Monitoring Controls
     func startMonitoring() {
         guard !isMonitoring else { return }
@@ -562,6 +582,7 @@ class StatsManager: ObservableObject {
         
         previousTimestamp = Date()
         
+        monitoringGeneration = UUID()
         isMonitoring = true
         lastUpdated = Date()
         networkTotals = .zero
@@ -586,10 +607,17 @@ class StatsManager: ObservableObject {
         delayedStopTimer?.invalidate()
         
         isMonitoring = false
+        compactDetailsVisible = false
+        monitoringGeneration = UUID()
+        hardware = HardwareStatsSnapshot()
+        networkProcesses = nil
+        networkLink = NetworkLinkDetails()
+        diskProcesses = nil
+        diskHealth = []
+        lastProcessIORefresh = .distantPast
         print("StatsManager: Monitoring stopped")
         cachedProcessStats.removeAll()
         lastProcessStatsUpdate = .distantPast
-        isProcessRefreshInFlight = false
         previousCPULoadInfo = nil
         if let previousCpuInfo {
             let size = vm_size_t(previousCpuInfoCount) * vm_size_t(MemoryLayout<integer_t>.size)
@@ -656,7 +684,9 @@ class StatsManager: ObservableObject {
 
         delayedStopTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             DispatchQueue.main.async {
-                self?.stopMonitoring()
+                guard let self else { return }
+                guard !self.compactDetailsVisible && !Defaults[.showCollapsedStats] else { return }
+                self.stopMonitoring()
             }
         }
     }
@@ -664,6 +694,7 @@ class StatsManager: ObservableObject {
     // MARK: - Private Methods
     @MainActor
     private func updateSystemStats() {
+        guard isMonitoring else { return }
         let cpuMetrics = getCPULoadBreakdown()
         let newCpuUsage = cpuMetrics.activeUsage
         let memorySnapshot = getMemorySnapshot()
@@ -745,7 +776,6 @@ class StatsManager: ObservableObject {
         cpuBreakdown = cpuMetrics
         memoryBreakdown = memorySnapshot.breakdown
         cpuLoadAverage = getLoadAverage()
-        gpuBreakdown = gpuSnapshot.breakdown
         if gpuDevices != gpuSnapshot.devices {
             gpuDevices = gpuSnapshot.devices
         }
@@ -761,7 +791,9 @@ class StatsManager: ObservableObject {
         // Update history arrays (sliding window)
         updateHistory(value: newCpuUsage, history: &cpuHistory)
         updateHistory(value: newMemoryUsage, history: &memoryHistory)
-        updateHistory(value: newGpuUsage, history: &gpuHistory)
+        if gpuSnapshot.devices.contains(where: { $0.utilization != nil }) {
+            updateHistory(value: newGpuUsage, history: &gpuHistory)
+        }
         updateHistory(value: downloadSpeed, history: &networkDownloadHistory)
         updateHistory(value: uploadSpeed, history: &networkUploadHistory)
         updateHistory(value: readSpeed, history: &diskReadHistory)
@@ -773,9 +805,70 @@ class StatsManager: ObservableObject {
         previousTimestamp = currentTime
         networkInterfaces = collectNetworkInterfaces(deltaTime: timeInterval)
         diskDevices = collectDiskDevices()
-        refreshProcessStatsIfNeeded(force: true)
+        refreshHardwareStats()
+        if shouldMonitorForStats || compactDetailsVisible || lastNotchState == "open" || !Defaults[.showCollapsedStats] {
+            refreshProcessStatsIfNeeded()
+            refreshProcessIOStats()
+        }
     }
     
+    @MainActor
+    private func refreshProcessIOStats() {
+        guard !processIORefreshInFlight, Date().timeIntervalSince(lastProcessIORefresh) >= 2 else { return }
+        let network = Defaults[.showNetworkGraph] || compactDetailsVisible
+        let disk = Defaults[.showDiskGraph] || compactDetailsVisible
+        guard network || disk else { networkProcesses = nil; diskProcesses = nil; return }
+        processIORefreshInFlight = true
+        let generation = monitoringGeneration
+        processIOQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.processIOCollector.collect(network: network, disk: disk, generation: generation)
+            let link = network ? NetworkLinkCollector.collect() : NetworkLinkDetails()
+            DispatchQueue.main.async {
+                self.processIORefreshInFlight = false
+                guard self.isMonitoring, self.monitoringGeneration == generation else { return }
+                self.networkLink = link
+                self.lastProcessIORefresh = Date()
+                self.networkProcesses = (Defaults[.showNetworkGraph] || self.compactDetailsVisible) ? result.network : nil
+                self.diskProcesses = (Defaults[.showDiskGraph] || self.compactDetailsVisible) ? result.disk : nil
+                self.diskHealth = (Defaults[.showDiskGraph] || self.compactDetailsVisible) ? result.health : []
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshHardwareStats() {
+        guard !hardwareRefreshInFlight else { return }
+        let sensors = Defaults[.showSensorsGraph] || Defaults[.showCollapsedStats]
+        let battery = Defaults[.showBatteryGraph]
+        let bluetooth = Defaults[.showBluetoothGraph]
+        guard sensors || battery || bluetooth else {
+            hardware = HardwareStatsSnapshot()
+            return
+        }
+        hardwareRefreshInFlight = true
+        let generation = monitoringGeneration
+        hardwareQueue.async { [weak self] in
+            guard let self else { return }
+            let snapshot = self.hardwareCollector.collect(sensors: sensors, battery: battery, bluetooth: bluetooth)
+            DispatchQueue.main.async {
+                self.hardwareRefreshInFlight = false
+                guard self.isMonitoring, self.monitoringGeneration == generation else { return }
+                var current = snapshot
+                if !Defaults[.showSensorsGraph] && !Defaults[.showCollapsedStats] { current.sensors = [] }
+                if !Defaults[.showBatteryGraph] { current.battery = nil }
+                if !Defaults[.showBluetoothGraph] { current.accessories = []; current.bluetoothAvailable = false }
+                self.hardware = current
+                if sensors, let temperature = self.cpuTemperature.celsius {
+                    self.updateHistory(value: temperature, history: &self.temperatureHistory)
+                }
+                if let percentage = current.battery?.percentage {
+                    self.updateHistory(value: percentage, history: &self.batteryHistory)
+                }
+            }
+        }
+    }
+
     private func updateHistory(value: Double, history: inout [Double]) {
         // Remove first element and append new value
         if history.count >= maxHistoryPoints {
@@ -953,31 +1046,7 @@ class StatsManager: ObservableObject {
         } else {
             usage = utilizationValues.reduce(0, +) / Double(utilizationValues.count)
         }
-        let breakdown = makeGPUBreakdown(from: devices)
-        return GPUMetricsSnapshot(usage: usage, breakdown: breakdown, devices: devices)
-    }
-    
-    private func makeGPUBreakdown(from devices: [GPUDeviceMetrics]) -> GPUBreakdown {
-        guard let primary = devices.first(where: { ($0.utilization ?? 0) > 0 || ($0.renderUtilization ?? 0) > 0 || ($0.tilerUtilization ?? 0) > 0 }) else {
-            return .zero
-        }
-        let fallbackTotal = max((primary.renderUtilization ?? 0) + (primary.tilerUtilization ?? 0), 0)
-        let total = max(primary.utilization ?? fallbackTotal, 0)
-        if total.isZero {
-            return GPUBreakdown(
-                render: primary.renderUtilization ?? 0,
-                compute: primary.tilerUtilization ?? 0,
-                video: 0,
-                other: 0
-            )
-        }
-        let render = min(primary.renderUtilization ?? 0, total)
-        let tiler = min(primary.tilerUtilization ?? 0, max(total - render, 0))
-        let remaining = max(total - render - tiler, 0)
-        let compute = remaining * 0.6
-        let video = remaining * 0.25
-        let other = max(remaining - compute - video, 0)
-        return GPUBreakdown(render: render, compute: compute, video: video, other: other)
+        return GPUMetricsSnapshot(usage: usage, devices: devices)
     }
 
     private func collectCPUCoreUsage() -> [CPUCoreUsage] {
@@ -1051,8 +1120,8 @@ class StatsManager: ObservableObject {
                 switch Int32(addr.pointee.sa_family) {
                 case AF_LINK:
                     if let data = interface.ifa_data?.assumingMemoryBound(to: if_data.self) {
-                        accumulator.bytesIn = UInt64(data.pointee.ifi_ibytes)
-                        accumulator.bytesOut = UInt64(data.pointee.ifi_obytes)
+                        accumulator.bytesIn = latestNetworkCounters[name]?.incoming ?? UInt64(data.pointee.ifi_ibytes)
+                        accumulator.bytesOut = latestNetworkCounters[name]?.outgoing ?? UInt64(data.pointee.ifi_obytes)
                     }
                 case AF_INET:
                     accumulator.ipv4 = stringFromSockaddr(addr)
@@ -1252,47 +1321,12 @@ class StatsManager: ObservableObject {
     }
     
     private func getNetworkStats() -> (bytesIn: UInt64, bytesOut: UInt64) {
-        // Use BSD sockets to get network interface statistics
-        var totalBytesIn: UInt64 = 0
-        var totalBytesOut: UInt64 = 0
-        
-        var ifaddrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrs) == 0 else {
-            return (totalBytesIn, totalBytesOut)
+        latestNetworkCounters = SystemTransferCounters.network()
+        let physical = latestNetworkCounters.filter { $0.key.hasPrefix("en") }
+        return physical.values.reduce(into: (bytesIn: UInt64(0), bytesOut: UInt64(0))) { result, counters in
+            result.bytesIn &+= counters.incoming
+            result.bytesOut &+= counters.outgoing
         }
-        
-        defer { freeifaddrs(ifaddrs) }
-        
-        var ptr = ifaddrs
-        while ptr != nil {
-            defer { ptr = ptr?.pointee.ifa_next }
-            
-            guard let interface = ptr?.pointee,
-                  interface.ifa_addr.pointee.sa_family == UInt8(AF_LINK) else {
-                continue
-            }
-            
-            let name = String(cString: interface.ifa_name)
-            // Skip loopback and virtual interfaces, but include en0, en1, etc. and Wi-Fi interfaces
-            guard !name.hasPrefix("lo") && 
-                  !name.hasPrefix("gif") && 
-                  !name.hasPrefix("stf") && 
-                  !name.hasPrefix("bridge") &&
-                  !name.hasPrefix("utun") &&
-                  !name.hasPrefix("awdl") else {
-                continue
-            }
-            
-            // Only count active interfaces (en0, en1, etc.)
-            if name.hasPrefix("en") || name.contains("Wi-Fi") {
-                if let data = interface.ifa_data?.assumingMemoryBound(to: if_data.self) {
-                    totalBytesIn += UInt64(data.pointee.ifi_ibytes)
-                    totalBytesOut += UInt64(data.pointee.ifi_obytes)
-                }
-            }
-        }
-        
-        return (totalBytesIn, totalBytesOut)
     }
     
     private func getDiskStats() -> (bytesRead: UInt64, bytesWritten: UInt64) {
@@ -1300,7 +1334,7 @@ class StatsManager: ObservableObject {
         var totalBytesRead: UInt64 = 0
         var totalBytesWritten: UInt64 = 0
         
-        let matchingDict = IOServiceMatching("IOStorage")
+        let matchingDict = IOServiceMatching("IOBlockStorageDriver")
         var iterator: io_iterator_t = 0
         let result = IOServiceGetMatchingServices(kIOMainPortDefault, matchingDict, &iterator)
         
@@ -1327,11 +1361,11 @@ class StatsManager: ObservableObject {
             }
             
             // Use the correct property names for APFS/modern filesystems
-            if let bytesRead = statistics["Bytes read from block device"] as? UInt64 {
+            if let bytesRead = statistics["Bytes (Read)"] as? UInt64 {
                 totalBytesRead += bytesRead
             }
             
-            if let bytesWritten = statistics["Bytes written to block device"] as? UInt64 {
+            if let bytesWritten = statistics["Bytes (Write)"] as? UInt64 {
                 totalBytesWritten += bytesWritten
             }
         }
@@ -1349,6 +1383,7 @@ class StatsManager: ObservableObject {
     }
     
     var gpuUsageString: String {
+        guard gpuDevices.contains(where: { $0.utilization != nil }) else { return "—" }
         return String(format: "%.1f%%", gpuUsage)
     }
     
@@ -1400,13 +1435,15 @@ class StatsManager: ObservableObject {
     
     // MARK: - Clear History Method
     func clearHistory() {
-        cpuHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        memoryHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        gpuHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        networkDownloadHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        networkUploadHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        diskReadHistory = Array(repeating: 0.0, count: maxHistoryPoints)
-        diskWriteHistory = Array(repeating: 0.0, count: maxHistoryPoints)
+        temperatureHistory = []
+        batteryHistory = []
+        cpuHistory = []
+        memoryHistory = []
+        gpuHistory = []
+        networkDownloadHistory = []
+        networkUploadHistory = []
+        diskReadHistory = []
+        diskWriteHistory = []
     }
     
     // MARK: - Process Monitoring Methods
@@ -1424,9 +1461,9 @@ class StatsManager: ObservableObject {
     
     @MainActor
     func getProcessesRankedByGPU() -> [ProcessStats] {
-        // For now, rank by CPU usage as GPU per-process stats are complex to obtain
-        refreshProcessStatsIfNeeded()
-        return cachedProcessStats.sorted { $0.cpuUsage > $1.cpuUsage }
+        // macOS does not expose reliable per-process GPU percentages here.
+        // A CPU ranking must not be presented as GPU telemetry.
+        return []
     }
     
     @MainActor
@@ -1437,14 +1474,16 @@ class StatsManager: ObservableObject {
 
         isProcessRefreshInFlight = true
 
+        let generation = monitoringGeneration
         Task.detached { [weak self] in
             guard let self else { return }
             let processes = StatsManager.collectTopProcesses(limit: self.maxProcessEntries)
             await MainActor.run {
+                guard self.isMonitoring, self.monitoringGeneration == generation else { self.isProcessRefreshInFlight = false; return }
                 self.cachedProcessStats = processes
                 self.lastProcessStatsUpdate = Date()
                 self.isProcessRefreshInFlight = false
-                self.topCPUProcesses = processes
+                self.topCPUProcesses = Array(processes.prefix(self.maxProcessEntries))
             }
         }
     }
@@ -1488,7 +1527,8 @@ class StatsManager: ObservableObject {
         for line in lines.dropFirst() {
             guard let parsed = parseProcessLine(String(line)) else { continue }
             let (pid, cpuUsage, command) = parsed
-            let (displayName, icon) = runningApplicationInfo(for: pid, fallbackCommand: command)
+            let displayName = command
+            let icon: NSImage? = nil
             let memoryUsage = residentMemory(for: pid)
 
             let process = ProcessStats(
@@ -1500,10 +1540,14 @@ class StatsManager: ObservableObject {
             )
 
             results.append(process)
-            if results.count >= limit { break }
+
         }
 
-        return results
+        let rankedIDs = Set(results.prefix(limit).map(\.pid) + results.sorted { $0.memoryUsage > $1.memoryUsage }.prefix(limit).map(\.pid))
+        return results.filter { rankedIDs.contains($0.pid) }.map { process in
+            let (name, icon) = runningApplicationInfo(for: process.pid, fallbackCommand: process.name)
+            return ProcessStats(pid: process.pid, name: name, cpuUsage: process.cpuUsage, memoryUsage: process.memoryUsage, icon: icon)
+        }
     }
 
     private static func parseProcessLine(_ rawLine: String) -> (pid_t, Double, String)? {

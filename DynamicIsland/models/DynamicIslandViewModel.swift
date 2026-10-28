@@ -22,6 +22,10 @@ import SwiftUI
 
 @MainActor
 class DynamicIslandViewModel: NSObject, ObservableObject {
+    struct FullscreenPresentation: Equatable {
+        var hide: Bool
+        var external: Bool
+    }
     @ObservedObject var coordinator = DynamicIslandViewCoordinator.shared
     @ObservedObject var detector = FullscreenMediaDetector.shared
 
@@ -43,6 +47,7 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
     var onViewTeardown: (() -> Void)?
     
     @Published var hideOnClosed: Bool = true
+    @Published private(set) var isExternalFullscreen = false
     @Published var isHoveringCalendar: Bool = false
     @Published var isBatteryPopoverActive: Bool = false
     @Published var isClipboardPopoverActive: Bool = false
@@ -185,7 +190,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
                     delegate.ensureWindowSize(
                         addShadowPadding(to: updatedTarget, isMinimalistic: Defaults[.enableMinimalisticUI]),
                         animated: true,
-                        force: false
+                        force: false,
+                        sourceViewModel: self
                     )
                 }
             }
@@ -211,7 +217,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
                     delegate.ensureWindowSize(
                         addShadowPadding(to: updatedTarget, isMinimalistic: Defaults[.enableMinimalisticUI]),
                         animated: true,
-                        force: false
+                        force: false,
+                        sourceViewModel: self
                     )
                 }
             }
@@ -240,7 +247,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
                     delegate.ensureWindowSize(
                         addShadowPadding(to: updatedTarget, isMinimalistic: Defaults[.enableMinimalisticUI]),
                         animated: false,
-                        force: false
+                        force: false,
+                        sourceViewModel: self
                     )
                 }
             }
@@ -261,7 +269,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
                     delegate.ensureWindowSize(
                         addShadowPadding(to: updatedTarget, isMinimalistic: Defaults[.enableMinimalisticUI]),
                         animated: true,
-                        force: false
+                        force: false,
+                        sourceViewModel: self
                     )
                 }
             }
@@ -284,7 +293,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
                     delegate.ensureWindowSize(
                         addShadowPadding(to: updatedTarget, isMinimalistic: false),
                         animated: true,
-                        force: false
+                        force: false,
+                        sourceViewModel: self
                     )
                 }
             }
@@ -321,7 +331,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
         AppDelegate.shared?.ensureWindowSize(
             addShadowPadding(to: updatedTarget, isMinimalistic: false),
             animated: true,
-            force: false
+            force: false,
+            sourceViewModel: self
         )
     }
 
@@ -337,7 +348,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
             delegate.ensureWindowSize(
                 addShadowPadding(to: updatedTarget, isMinimalistic: Defaults[.enableMinimalisticUI]),
                 animated: true,
-                force: false
+                force: false,
+                sourceViewModel: self
             )
         }
     }
@@ -348,28 +360,44 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
             .publisher(.enableFullscreenMediaDetection)
             .map(\.newValue)
 
-        // 2) For each non‑nil screen name, map to a Bool publisher for that screen's status
+        // Resolve each display separately so fullscreen on the external display
+        // never hides the built-in display's content.
         let statusPublisher = $screen
             .compactMap { $0 }
             .removeDuplicates()
-            .map { screenName in
+            .map { screenName -> AnyPublisher<FullscreenPresentation, Never> in
                 self.detector.$fullscreenStatus
-                    .map { $0[screenName] ?? false }
+                    .combineLatest(self.detector.$externalFullscreenScreens)
+                    .map { status, externalScreens in
+                        FullscreenPresentation(hide: status[screenName] ?? false,
+                                               external: externalScreens.contains(screenName))
+                    }
                     .removeDuplicates()
+                    .eraseToAnyPublisher()
             }
             .switchToLatest()
+            .eraseToAnyPublisher()
 
         // 3) Combine enabled & status, animate only on changes
         Publishers.CombineLatest(statusPublisher, enabledPublisher)
-            .map { status, enabled in enabled && status }
+            .map { status, enabled in
+                FullscreenPresentation(hide: status.external || (enabled && status.hide), external: status.external)
+            }
             .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] shouldHide in
-                withAnimation(.smooth) {
-                    self?.hideOnClosed = shouldHide
-                }
+            .sink { [weak self] status in
+                self?.applyFullscreenPresentation(status)
             }
             .store(in: &cancellables)
+    }
+
+    func applyFullscreenPresentation(_ status: FullscreenPresentation) {
+        withAnimation(.smooth) {
+            isExternalFullscreen = status.external
+            hideOnClosed = status.hide
+        }
+        if status.external && notchState == .open { close() }
+        AppDelegate.shared?.updateFullscreenPresentation(for: self)
     }
     
     // Computed property for effective notch height
@@ -393,6 +421,7 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
     }
 
     func open() {
+        guard !isExternalFullscreen else { return }
         let targetSize = calculateDynamicNotchSize()
 
         let applyWindowResize: () -> Void = {
@@ -400,7 +429,8 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
             delegate.ensureWindowSize(
                 addShadowPadding(to: targetSize, isMinimalistic: Defaults[.enableMinimalisticUI]),
                 animated: false,
-                force: true
+                force: true,
+                sourceViewModel: self
             )
         }
 
@@ -420,7 +450,9 @@ class DynamicIslandViewModel: NSObject, ObservableObject {
     
     private func calculateDynamicNotchSize() -> CGSize {
         let baseSize = Defaults[.enableMinimalisticUI] ? minimalisticOpenNotchSize(isDynamicIslandMode: shouldUseDynamicIslandMode(for: screen)) : openNotchSize
-        var adjustedSize = baseSize
+        var adjustedSize = codexUsageAdjustedNotchSize(
+            from: baseSize, isUsageTabActive: coordinator.currentView == .llmUsage
+        )
 
         if coordinator.currentView == .notes || coordinator.currentView == .clipboard {
             let preferred = coordinator.notesLayoutState.preferredHeight

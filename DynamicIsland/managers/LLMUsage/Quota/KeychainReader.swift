@@ -1,6 +1,5 @@
 import Foundation
 import Security
-import Darwin
 
 enum KeychainReader {
     static func genericPassword(service: String, account: String? = nil) -> String? {
@@ -117,15 +116,7 @@ enum ClaudeKeychainStore {
     /// Writes and closes stdin without allowing a vanished reader to terminate Atoll.
     /// Descriptor-local suppression preserves signal handling elsewhere in the app.
     static func writeInput(_ input: Data, to handle: FileHandle) -> Bool {
-        defer { try? handle.close() }
-        guard fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return false }
-        do {
-            try handle.write(contentsOf: input)
-            return true
-        } catch {
-            // EPIPE and other write failures are operation failures, not success.
-            return false
-        }
+        SubprocessInputWriter.write(input, to: handle)
     }
 
     private static func run(arguments: [String], input: Data? = nil) -> (status: Int32, output: Data) {

@@ -1197,6 +1197,17 @@ extension Defaults.Keys {
     
         // MARK: Downloads
     static let enableDownloadListener = Key<Bool>("enableDownloadListener", default: true)
+
+    // MARK: Codex task indicator
+    /// Shows a breathing dot on the collapsed notch while a Codex task runs.
+    static let showCodexTaskIndicator = Key<Bool>("showCodexTaskIndicator", default: true)
+    /// Remote machines to poll over SSH, comma separated (e.g. "hcf@192.168.2.59").
+    /// Needs passwordless SSH. Empty means local-only.
+    static let codexRemoteHosts = Key<String>("codexRemoteHosts", default: "hcf@192.168.2.59")
+    /// Play a sound when a Codex task finishes (local or remote).
+    static let codexTaskCompletionSound = Key<Bool>("codexTaskCompletionSound", default: true)
+    /// Opt-in phone push, mirrored to Apple Watch through Bark's iPhone notifications.
+    static let codexWatchNotifications = Key<Bool>("codexWatchNotifications", default: false)
     static let enableSafariDownloads = Key<Bool>("enableSafariDownloads", default: true)
     static let selectedDownloadIndicatorStyle = Key<DownloadIndicatorStyle>("selectedDownloadIndicatorStyle", default: DownloadIndicatorStyle.progress)
     static let showDownloadSpeed = Key<Bool>("showDownloadSpeed", default: false)
@@ -1240,7 +1251,10 @@ extension Defaults.Keys {
     static let enableWobbleAnimation = Key<Bool>("enableWobbleAnimation", default: false)
     
     // MARK: Media Controller
-    static let mediaController = Key<MediaControllerType>("mediaController", default: defaultMediaController)
+    // 本地改动：默认值固定为 .nowPlaying（不跟随 macOS 版本），
+    // 保证第三方播放器（网易云音乐等）也能识别。
+    // 已在用户偏好中写过 .appleMusic 的，需清掉 mediaController 键才会切过来。
+    static let mediaController = Key<MediaControllerType>("mediaController", default: .nowPlaying)
     static let spotifySPDCCookie = Key<String>("spotifySPDCCookie", default: "")
     static let spotifyAuthAccessToken = Key<String>("spotifyAuthAccessToken", default: "")
     static let spotifyAuthAccessTokenExpiration = Key<Double>("spotifyAuthAccessTokenExpiration", default: 0)
@@ -1288,6 +1302,7 @@ extension Defaults.Keys {
     static let enableNewAPIProvider = Key<Bool>("enableNewAPIProvider", default: false)
     static let newAPIAccounts = Key<[NewAPIAccount]>("newAPIAccounts", default: [])
     static let autoStartStatsMonitoring = Key<Bool>("autoStartStatsMonitoring", default: true)
+    static let showCollapsedStats = Key<Bool>("showCollapsedStats", default: true)
     static let statsStopWhenNotchCloses = Key<Bool>("statsStopWhenNotchCloses", default: true)
     static let statsUpdateInterval = Key<Double>("statsUpdateInterval", default: 1.0)
     static let showCpuGraph = Key<Bool>("showCpuGraph", default: true)
@@ -1295,6 +1310,11 @@ extension Defaults.Keys {
     static let showGpuGraph = Key<Bool>("showGpuGraph", default: true)
     static let showNetworkGraph = Key<Bool>("showNetworkGraph", default: false)
     static let showDiskGraph = Key<Bool>("showDiskGraph", default: false)
+    static let showSensorsGraph = Key<Bool>("showSensorsGraph", default: true)
+    static let showBatteryGraph = Key<Bool>("showBatteryGraph", default: true)
+    static let showBluetoothGraph = Key<Bool>("showBluetoothGraph", default: false)
+    static let showClockGraph = Key<Bool>("showClockGraph", default: false)
+    static let statsTimeZones = Key<[String]>("statsTimeZones", default: [TimeZone.current.identifier, "UTC"])
     static let cpuTemperatureUnit = Key<LockScreenWeatherTemperatureUnit>("cpuTemperatureUnit", default: .matchingSystemPreference)
     
     // MARK: Terminal Feature
@@ -1355,6 +1375,10 @@ extension Defaults.Keys {
     static let colorHistorySize = Key<Int>("colorHistorySize", default: 10)
     static let showColorPickerIcon = Key<Bool>("showColorPickerIcon", default: true)
     
+    // MARK: Window Switcher
+    static let enableWindowSwitcher = Key<Bool>("enableWindowSwitcher", default: false)
+    static let windowSwitcherShortcut = Key<String>("windowSwitcherShortcut", default: "option")
+
     // MARK: Clipboard Feature
     static let enableClipboardManager = Key<Bool>("enableClipboardManager", default: true)
     static let clipboardHistorySize = Key<Int>("clipboardHistorySize", default: 3)
@@ -1525,13 +1549,14 @@ extension Defaults.Keys {
     static let enableAppleNotesSync = Key<Bool>("enableAppleNotesSync", default: false)
     static let appleNotesLastSyncDate = Key<Date?>("appleNotesLastSyncDate", default: nil)
     
-    // Helper to determine the default media controller based on macOS version
+    // 默认使用 Now Playing（系统 MediaRemote 管道，app 无关）。
+    //
+    // 上游默认在 macOS 15.4+ 选 .appleMusic，但该控制器硬编码 bundle id
+    // "com.apple.Music"（见 AppleMusicController.swift:118 与 :424），
+    // 网易云音乐（com.netease.163music）等第三方播放器一律不显示。
+    // NowPlayingController 走系统管道，不挑应用。
     static var defaultMediaController: MediaControllerType {
-        if #available(macOS 15.4, *) {
-            return .appleMusic
-        } else {
-            return .nowPlaying
-        }
+        return .nowPlaying
     }
     
     // Migration helper to convert from legacy enableGradient Boolean to new ProgressBarStyle enum

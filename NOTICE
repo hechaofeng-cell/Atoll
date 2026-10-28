@@ -10,3 +10,11 @@ FingerprintScan.json is the "Fingerprint Scan" animation by Eddy Gann,
 downloaded from LottieFiles and used under the Lottie Simple License:
 https://lottiefiles.com/free-animation/fingerprint-scan-VQf6EWRtkS
 https://lottiefiles.com/page/license
+
+System monitoring includes implementation derived from and informed by Stats
+(https://github.com/exelban/stats), copyright (c) 2019 Serhiy Mytrovtsiy,
+licensed under MIT. The full notice is bundled in Resources/Licenses/Stats-MIT.txt.
+
+Window switching includes code derived from AltTab (https://github.com/lwouis/alt-tab-macos)
+and the user's local mac-window-manager/alt-tab-macos checkout, licensed under GPL-3.0.
+The full license is bundled in Resources/Licenses/AltTab-GPL-3.0.txt.

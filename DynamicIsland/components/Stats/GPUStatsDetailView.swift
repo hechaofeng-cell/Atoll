@@ -20,19 +20,16 @@ import SwiftUI
 
 struct GPUStatsDetailView: View {
     @ObservedObject private var statsManager = StatsManager.shared
-    @State private var topProcesses: [ProcessStats] = []
     
     private let accentColor = Color.purple
     private let cardBackground = Color(nsColor: .windowBackgroundColor).opacity(0.65)
-    private let processDisplayLimit = 8
     
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 StatsCard(title: String(localized: "GPU Overview"), padding: 16, background: cardBackground, cornerRadius: 12) {
                     GPUUsageDashboard(
-                        usage: statsManager.gpuUsage,
-                        breakdown: statsManager.gpuBreakdown,
+                        usage: statsManager.gpuDevices.contains(where: { $0.utilization != nil }) ? statsManager.gpuUsage : nil,
                         averageUsage: statsManager.avgGpuUsage,
                         lastUpdated: statsManager.lastUpdated,
                         accentColor: accentColor,
@@ -40,8 +37,12 @@ struct GPUStatsDetailView: View {
                     )
                 }
                 
+                StatsHistoryCard(values: statsManager.gpuHistory, color: .purple, ceiling: 100)
+
                 StatsCard(title: String(localized: "Top Processes"), padding: 16, background: cardBackground, cornerRadius: 12) {
-                    CPUProcessList(processes: topProcesses, accentColor: accentColor, displayLimit: processDisplayLimit)
+                    Text("Per-process GPU usage is unavailable on this Mac. Device measurements are shown below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 if !statsManager.gpuDevices.isEmpty {
@@ -53,21 +54,11 @@ struct GPUStatsDetailView: View {
             .padding(16)
         }
         .frame(minWidth: 360, minHeight: 380)
-        .onAppear(perform: refreshProcesses)
-        .onReceive(statsManager.$lastUpdated) { _ in
-            refreshProcesses()
-        }
-    }
-    
-    private func refreshProcesses() {
-        let processes = statsManager.getProcessesRankedByGPU()
-        topProcesses = Array(processes.prefix(processDisplayLimit))
     }
 }
 
 private struct GPUUsageDashboard: View {
-    let usage: Double
-    let breakdown: GPUBreakdown
+    let usage: Double?
     let averageUsage: Double
     let lastUpdated: Date
     let accentColor: Color
@@ -104,27 +95,7 @@ private struct GPUUsageDashboard: View {
     }
 
     private var breakdownAndMeta: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 20) {
-                breakdownSection
-                metaSection
-            }
-            VStack(alignment: .leading, spacing: 16) {
-                breakdownSection
-                Divider().padding(.vertical, 4)
-                metaSection
-            }
-        }
-    }
-
-    private var breakdownSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            DetailRow(color: accentColor.opacity(0.9), label: String(localized: "Render"), value: StatsFormatting.percentage(breakdown.render))
-            DetailRow(color: accentColor.opacity(0.7), label: String(localized: "Compute"), value: StatsFormatting.percentage(breakdown.compute))
-            DetailRow(color: accentColor.opacity(0.55), label: String(localized: "Video"), value: StatsFormatting.percentage(breakdown.video))
-            DetailRow(color: accentColor.opacity(0.45), label: String(localized: "Other"), value: StatsFormatting.percentage(breakdown.other))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        metaSection
     }
 
     private var metaSection: some View {
@@ -132,7 +103,7 @@ private struct GPUUsageDashboard: View {
             Text("Averages")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            DetailRow(color: nil, label: String(localized: "Session Avg"), value: StatsFormatting.percentage(averageUsage))
+            DetailRow(color: nil, label: String(localized: "Session Avg"), value: usage == nil ? "—" : StatsFormatting.percentage(averageUsage))
             DetailRow(color: nil, label: String(localized: "Last Update"), value: formattedTimestamp(lastUpdated))
             if let device = primaryDevice {
                 Divider().padding(.vertical, 4)
@@ -148,7 +119,7 @@ private struct GPUUsageDashboard: View {
     }
 
     private var renderEngineUtilization: Double? {
-        primaryDevice?.renderUtilization ?? breakdown.render
+        primaryDevice?.renderUtilization
     }
 
     private var tilerUtilization: Double? {
@@ -157,7 +128,7 @@ private struct GPUUsageDashboard: View {
 }
 
 private struct GPUEngineGauges: View {
-    let usage: Double
+    let usage: Double?
     let render: Double?
     let tiler: Double?
     let accentColor: Color
@@ -180,7 +151,7 @@ private struct GPUEngineGauges: View {
 }
 
 private struct GPUUsageRing: View {
-    let usage: Double
+    let usage: Double?
     let accentColor: Color
     var diameter: CGFloat = 108
     var lineWidth: CGFloat = 12
@@ -189,9 +160,9 @@ private struct GPUUsageRing: View {
         ZStack {
             Circle()
                 .stroke(accentColor.opacity(0.25), lineWidth: lineWidth)
-            RingArc(start: 0, end: CGFloat(min(max(usage / 100, 0), 1)), color: accentColor, lineWidth: lineWidth)
+            RingArc(start: 0, end: CGFloat(min(max((usage ?? 0) / 100, 0), 1)), color: accentColor, lineWidth: lineWidth)
             VStack(spacing: 4) {
-                Text(StatsFormatting.percentage(usage))
+                Text(usage.map(StatsFormatting.percentage) ?? "—")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                 Text(String(localized: "stats_resource_active", defaultValue: "Active"))
                     .font(.footnote)

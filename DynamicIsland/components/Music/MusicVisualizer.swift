@@ -28,7 +28,6 @@ import Defaults
 class AudioSpectrum: NSView {
     private var barLayers: [CAShapeLayer] = []
     private var isPlaying: Bool = true
-    private var animationTimer: Timer?
     
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -36,10 +35,6 @@ class AudioSpectrum: NSView {
         setupBars()
     }
 
-    deinit {
-        animationTimer?.invalidate()
-    }
-    
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         wantsLayer = true
@@ -69,54 +64,65 @@ class AudioSpectrum: NSView {
             barLayers.append(barLayer)
             layer?.addSublayer(barLayer)
         }
+        resetBars(animated: false)
     }
     
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
-            stopAnimating()
+            stopAnimating(animated: false)
         } else if isPlaying {
             startAnimating()
         }
     }
 
     private func startAnimating() {
-        guard animationTimer == nil else { return }
-        animationTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
-            self?.updateBars()
-        }
-    }
-    
-    private func stopAnimating() {
-        animationTimer?.invalidate()
-        animationTimer = nil
-        resetBars()
-    }
-    
-    private func updateBars() {
+        guard window != nil else { return }
         for barLayer in barLayers {
-            let animation = CABasicAnimation(keyPath: "transform.scale.y")
-            animation.fromValue = barLayer.presentation()?.value(forKeyPath: "transform.scale.y") ?? 0.35
-            animation.toValue = CGFloat.random(in: 0.35 ... 1.0)
-            animation.duration = 0.3
-            animation.autoreverses = true
-            animation.fillMode = .forwards
-            animation.isRemovedOnCompletion = false
-            if #available(macOS 13.0, *) {
-                animation.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 24, preferred: 24)
-            }
+            guard barLayer.animation(forKey: "scaleY") == nil else { continue }
+            // Let each column finish its own curve instead of replacing an
+            // autoreversing animation halfway through every 300 ms.
+            let restingScale = barLayer.presentation()?.transform.m22 ?? barLayer.transform.m22
+            barLayer.removeAnimation(forKey: "settle")
+            let animation = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            animation.values = [restingScale, CGFloat.random(in: 0.7...1),
+                                CGFloat.random(in: 0.25...0.5), CGFloat.random(in: 0.6...0.95),
+                                CGFloat.random(in: 0.3...0.6), restingScale]
+            animation.keyTimes = [0, 0.2, 0.4, 0.6, 0.8, 1]
+            animation.calculationMode = .linear
+            animation.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 5)
+            animation.duration = Double.random(in: 1.1...1.8)
+            animation.repeatCount = .infinity
+            animation.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
             barLayer.add(animation, forKey: "scaleY")
         }
     }
     
-    private func resetBars() {
+    private func stopAnimating(animated: Bool = true) {
+        resetBars(animated: animated)
+    }
+
+    private func resetBars(animated: Bool) {
         for barLayer in barLayers {
+            let currentScale = barLayer.presentation()?.transform.m22 ?? barLayer.transform.m22
             barLayer.removeAllAnimations()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             barLayer.transform = CATransform3DMakeScale(1, 0.35, 1)
+            CATransaction.commit()
+            if animated && window != nil {
+                let settle = CABasicAnimation(keyPath: "transform.scale.y")
+                settle.fromValue = currentScale
+                settle.toValue = 0.35
+                settle.duration = 0.22
+                settle.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                barLayer.add(settle, forKey: "settle")
+            }
         }
     }
     
     func setPlaying(_ playing: Bool) {
+        guard isPlaying != playing else { return }
         isPlaying = playing
         if isPlaying {
             startAnimating()

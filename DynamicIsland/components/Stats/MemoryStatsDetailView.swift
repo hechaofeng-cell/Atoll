@@ -19,236 +19,124 @@
 import SwiftUI
 
 struct MemoryStatsDetailView: View {
-    @ObservedObject private var statsManager = StatsManager.shared
-    @State private var topProcesses: [ProcessStats] = []
-    
-    private let accentColor = Color.green
-    private let cardBackground = Color(nsColor: .windowBackgroundColor).opacity(0.65)
-    private let processDisplayLimit = 8
-    
+    @ObservedObject private var manager = StatsManager.shared
+    private var memory: MemoryBreakdown { manager.memoryBreakdown }
+    private let appColor = Color.blue
+    private let wiredColor = Color.orange
+    private let compressedColor = Color.pink
+
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
-                StatsCard(title: String(localized: "Memory Overview"), padding: 16, background: cardBackground, cornerRadius: 12) {
-                    MemoryUsageDashboard(breakdown: statsManager.memoryBreakdown, accentColor: accentColor)
+            VStack(spacing: 18) {
+                HStack(spacing: 40) {
+                    MemoryPressureDial(pressure: memory.pressure)
+                    usageRing
+                }.frame(maxWidth: .infinity).padding(.vertical, 12)
+                StatsSectionHeading(title: String(localized: "Load History"))
+                StatsHistoryChart(values: manager.memoryHistory, color: .blue, ceiling: 100)
+                StatsSectionHeading(title: String(localized: "Detailed Information"))
+                VStack(spacing: 10) {
+                    DetailRow(color: nil, label: String(localized: "Used"), value: bytes(memory.usedBytes))
+                    memoryBar.frame(height: 10).padding(.bottom, 3)
+                    DetailRow(color: appColor, label: String(localized: "App Memory"), value: bytes(memory.appBytes))
+                    DetailRow(color: wiredColor, label: String(localized: "Wired Memory"), value: bytes(memory.wiredBytes))
+                    DetailRow(color: compressedColor, label: String(localized: "Compressed Memory"), value: bytes(memory.compressedBytes))
+                    DetailRow(color: .gray.opacity(0.4), label: String(localized: "Available Memory"), value: bytes(memory.freeBytes))
+                    DetailRow(color: nil, label: String(localized: "Cached"), value: bytes(memory.cacheBytes))
+                    DetailRow(color: nil, label: String(localized: "Total"), value: bytes(memory.totalBytes))
+                    DetailRow(color: nil, label: String(localized: "Swap"), value: bytes(memory.swap.usedBytes))
                 }
-                
-                StatsCard(title: String(localized: "Top Processes"), padding: 16, background: cardBackground, cornerRadius: 12) {
-                    CPUProcessList(processes: topProcesses, accentColor: accentColor, displayLimit: processDisplayLimit)
-                }
-
-                StatsCard(title: String(localized: "Pressure & Swap"), padding: 16, background: cardBackground, cornerRadius: 12) {
-                    MemoryHealthView(breakdown: statsManager.memoryBreakdown, accentColor: accentColor)
-                }
-            }
-            .padding(16)
+                StatsSectionHeading(title: String(localized: "Top Processes"))
+                MemoryProcessTable(processes: Array(manager.getProcessesRankedByMemory().prefix(8)))
+            }.padding(18)
         }
-        .frame(minWidth: 380, minHeight: 420)
-        .onAppear(perform: refreshProcesses)
-        .onReceive(statsManager.$lastUpdated) { _ in
-            refreshProcesses()
-        }
-    }
-    
-    private func refreshProcesses() {
-        let processes = statsManager.getProcessesRankedByMemory()
-        topProcesses = Array(processes.prefix(processDisplayLimit))
-    }
-}
-
-private struct MemoryUsageDashboard: View {
-    let breakdown: MemoryBreakdown
-    let accentColor: Color
-    
-    private let freeColor = Color.gray.opacity(0.28)
-    
-    var body: some View {
-        let totalsSection = VStack(alignment: .leading, spacing: 12) {
-            DetailRow(color: accentColor.opacity(0.8), label: String(localized: "Used"), value: formattedBytes(breakdown.usedBytes))
-            DetailRow(color: freeColor.opacity(0.9), label: String(localized: "Free"), value: formattedBytes(breakdown.freeBytes))
-            DetailRow(color: nil, label: String(localized: "Total"), value: formattedBytes(breakdown.totalBytes))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        
-        let breakdownSection = VStack(alignment: .leading, spacing: 8) {
-            Text("Breakdown")
-                .font(.caption)
-                .foregroundColor(.secondary)
-            MemoryBreakdownRow(label: String(localized: "App"), value: breakdown.appBytes, total: breakdown.totalBytes, color: accentColor.opacity(0.85))
-            MemoryBreakdownRow(label: String(localized: "Cached"), value: breakdown.cacheBytes, total: breakdown.totalBytes, color: accentColor.opacity(0.65))
-            MemoryBreakdownRow(label: String(localized: "Wired"), value: breakdown.wiredBytes, total: breakdown.totalBytes, color: accentColor.opacity(0.45))
-            MemoryBreakdownRow(label: String(localized: "Compressed"), value: breakdown.compressedBytes, total: breakdown.totalBytes, color: accentColor.opacity(0.35))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        
-        return ViewThatFits(in: .horizontal) {
-            VStack(alignment: .leading, spacing: 20) {
-                usageRing
-                totalsSection
-                Divider().padding(.vertical, 4)
-                breakdownSection
-            }
-            HStack(alignment: .top, spacing: 28) {
-                usageRing
-                totalsSection
-                breakdownSection
-            }
-        }
-    }
-    
-    private func formattedBytes(_ value: UInt64) -> String {
-        StatsFormatting.bytes(value)
     }
 
+    private var segments: [(Double, Color)] {
+        let total = max(Double(memory.totalBytes), 1)
+        return [(Double(memory.appBytes) / total, appColor),
+                (Double(memory.wiredBytes) / total, wiredColor),
+                (Double(memory.compressedBytes) / total, compressedColor)]
+    }
     private var usageRing: some View {
         ZStack {
-            Circle()
-                .stroke(freeColor.opacity(0.35), lineWidth: 14)
-                .frame(width: 128, height: 128)
-            
-            MemoryUsageRing(breakdown: breakdown, usedColor: accentColor, freeColor: freeColor)
-                .frame(width: 128, height: 128)
-            
-            VStack(spacing: 4) {
-                Text(StatsFormatting.percentage(breakdown.usedPercentage))
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                Text("Used")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
+            Circle().stroke(.secondary.opacity(0.18), lineWidth: 10)
+            ForEach(segments.indices, id: \.self) { index in
+                let start = min(1, segments.prefix(index).reduce(0) { $0 + $1.0 })
+                let end = min(1, start + segments[index].0)
+                RingArc(start: start, end: end, color: segments[index].1, lineWidth: 10)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+            Text(memory.totalBytes > 0 ? String(format: "%.0f%%", memory.usedPercentage) : "—")
+                .font(.system(size: 25, weight: .semibold, design: .rounded)).monospacedDigit()
+        }.frame(width: 106, height: 106)
     }
-}
-
-private struct MemoryUsageRing: View {
-    let breakdown: MemoryBreakdown
-    let usedColor: Color
-    let freeColor: Color
-    
-    var body: some View {
-        ZStack {
-            let usedFraction = CGFloat(min(max(breakdown.usedPercentage / 100, 0), 1))
-            if usedFraction > 0 {
-                RingArc(start: 0, end: usedFraction, color: usedColor, lineWidth: 14)
+    private var memoryBar: some View {
+        GeometryReader { geometry in
+            HStack(spacing: 0) {
+                ForEach(segments.indices, id: \.self) { index in
+                    Rectangle().fill(segments[index].1)
+                        .frame(width: geometry.size.width * min(1, max(0, segments[index].0)))
+                }
+                Color.secondary.opacity(0.15)
             }
-            if usedFraction < 1 {
-                RingArc(start: usedFraction, end: 1, color: freeColor.opacity(0.65), lineWidth: 14)
-            }
-        }
+        }.clipShape(RoundedRectangle(cornerRadius: 4))
     }
+    private func bytes(_ value: UInt64) -> String { StatsFormatting.bytes(value) }
 }
 
-private struct MemoryBreakdownRow: View {
-    let label: String
-    let value: UInt64
-    let total: UInt64
-    let color: Color
-    
-    var body: some View {
-        let percent = total > 0 ? Double(value) / Double(total) * 100 : 0
-        return DetailRow(color: color, label: label, value: "\(StatsFormatting.bytes(value)) · \(StatsFormatting.percentage(percent))")
-    }
-}
-
-private struct MemoryHealthView: View {
-    let breakdown: MemoryBreakdown
-    let accentColor: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            MemoryPressureIndicator(pressure: breakdown.pressure)
-            Divider().padding(.vertical, 4)
-            SwapUsageView(swap: breakdown.swap, accentColor: accentColor)
-        }
-    }
-}
-
-private struct MemoryPressureIndicator: View {
+private struct MemoryPressureDial: View {
     let pressure: MemoryPressure
-
-    private var status: (title: String, color: Color, description: String) {
+    private var position: Double {
+        switch pressure.level { case .normal: return 0.2; case .warning: return 0.5; case .critical: return 0.85 }
+    }
+    private var title: String {
+        guard pressure.rawValue != 0 else { return "—" }
         switch pressure.level {
-        case .normal:
-            return (String(localized: "Normal"), Color.green, String(localized: "System memory pressure is nominal."))
-        case .warning:
-            return (String(localized: "Warning"), Color.orange, String(localized: "Memory pressure is elevated. Closing apps may help."))
-        case .critical:
-            return (String(localized: "Critical"), Color.red, String(localized: "Memory pressure is critical; the system may purge aggressively."))
+        case .normal: return String(localized: "Normal")
+        case .warning: return String(localized: "Warning")
+        case .critical: return String(localized: "Critical")
         }
     }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Pressure")
-                .font(.caption)
-                .foregroundColor(.secondary)
+        VStack(spacing: 6) {
+            ZStack {
+                ForEach(0..<3) { index in
+                    Circle().trim(from: CGFloat(index) / 6, to: CGFloat(index + 1) / 6)
+                        .stroke([Color.green, .yellow, .red][index], style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                        .rotationEffect(.degrees(180))
+                }
+                if pressure.rawValue != 0 {
+                    Capsule().fill(.blue).frame(width: 43, height: 3)
+                        .offset(x: -21).rotationEffect(.degrees(position * 180))
+                    Circle().fill(.blue).frame(width: 7, height: 7)
+                }
+            }.frame(width: 106, height: 106).frame(height: 58, alignment: .top).clipped()
+            Text(title).font(.system(size: 15, weight: .semibold))
+            Text("Pressure").font(.caption2).foregroundStyle(.secondary)
+        }.frame(width: 120)
+    }
+}
 
+struct MemoryProcessTable: View {
+    let processes: [ProcessStats]
+    var body: some View {
+        VStack(spacing: 10) {
             HStack {
-                Capsule()
-                    .fill(status.color.opacity(0.16))
-                    .overlay(
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(status.color)
-                                .frame(width: 10, height: 10)
-                            Text(status.title)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(status.color)
-                        }
-                        .padding(.horizontal, 12)
-                    )
-                    .frame(height: 28)
-                Spacer()
+                Text("Process"); Spacer(); Text("Memory Usage")
+            }.font(.caption).foregroundStyle(.secondary)
+            if processes.isEmpty {
+                Text("Collecting process activity…").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12)
             }
-
-            Text(status.description)
-                .font(.footnote)
-                .foregroundColor(.secondary)
-        }
-    }
-}
-
-private struct SwapUsageView: View {
-    let swap: MemorySwap
-    let accentColor: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Swap")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            if swap.totalBytes > 0 {
-                DetailRow(color: accentColor.opacity(0.85), label: String(localized: "Used"), value: StatsFormatting.bytes(swap.usedBytes))
-                DetailRow(color: accentColor.opacity(0.55), label: String(localized: "Free"), value: StatsFormatting.bytes(swap.freeBytes))
-                DetailRow(color: nil, label: String(localized: "Total"), value: StatsFormatting.bytes(swap.totalBytes))
-                SwapUsageBar(usedBytes: swap.usedBytes, totalBytes: swap.totalBytes, tint: accentColor)
-                    .frame(height: 8)
-            } else {
-                Text("Swap is disabled on this system.")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            }
-        }
-    }
-}
-
-private struct SwapUsageBar: View {
-    let usedBytes: UInt64
-    let totalBytes: UInt64
-    let tint: Color
-
-    var body: some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            let progress = totalBytes > 0 ? min(max(Double(usedBytes) / Double(totalBytes), 0), 1) : 0
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.08))
-                Capsule()
-                    .fill(tint.opacity(0.8))
-                    .frame(width: width * progress)
+            ForEach(processes, id: \.pid) { process in
+                HStack(spacing: 8) {
+                    Group {
+                        if let icon = process.icon { Image(nsImage: icon).resizable().scaledToFit() }
+                        else { Image(systemName: "app").foregroundStyle(.secondary) }
+                    }.frame(width: 18, height: 18)
+                    Text(process.name).lineLimit(1).truncationMode(.tail).help(process.name)
+                    Spacer(minLength: 8)
+                    Text(process.memoryUsageString).monospacedDigit().fixedSize()
+                }.font(.system(size: 13))
             }
         }
     }

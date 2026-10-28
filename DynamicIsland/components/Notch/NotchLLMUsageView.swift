@@ -27,7 +27,6 @@ enum AntigravityPool: String, CaseIterable {
 struct NotchLLMUsageView: View {
     @ObservedObject private var manager = LLMUsageManager.shared
     @State private var antigravityPool: AntigravityPool = .gemini
-
     private func isEnabled(_ provider: ProviderID) -> Bool { Defaults[provider.enabledKey] }
 
     private var enabledProviders: [ProviderID] {
@@ -48,7 +47,7 @@ struct NotchLLMUsageView: View {
 
     @ViewBuilder
     private func card(for provider: ProviderID) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Text(provider.displayName)
                     .font(.headline)
@@ -75,16 +74,21 @@ struct NotchLLMUsageView: View {
                     .controlSize(.mini)
                 }
             }
-            switch manager.results[provider] ?? .loading {
-            case .loading:
-                ProgressView().controlSize(.small)
-            case .failure(let reason):
-                Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            case .success(let snap):
-                if provider == .newAPI {
-                    newAPISuccess(snap)
-                } else {
-                    success(snap, provider: provider)
+
+            if provider == .codex {
+                CodexUsageCalendarView(cellSize: 30, showsLegend: false)
+            } else {
+                switch manager.results[provider] ?? .loading {
+                case .loading:
+                    ProgressView().controlSize(.small)
+                case .failure(let reason):
+                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                case .success(let snap):
+                    if provider == .newAPI {
+                        newAPISuccess(snap)
+                    } else {
+                        success(snap, provider: provider)
+                    }
                 }
             }
         }
@@ -239,12 +243,12 @@ struct NotchLLMUsageView: View {
     }
 
     @ViewBuilder
-    private func quotaGauge(_ label: String, _ limit: UsageLimit) -> some View {
+    private func quotaGauge(_ label: String, _ limit: UsageLimit, prominent: Bool = false) -> some View {
         let usedPct = Int(limit.used.rounded())
         let leftPct = max(0, 100 - usedPct)
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: prominent ? 7 : 3) {
             HStack {
-                Text(label).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                Text(label).font(prominent ? .subheadline.weight(.semibold) : .caption2.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
                 if let resets = resetsIn(limit.resetsAt) {
                     Text(resets).font(.caption2).foregroundStyle(.secondary)
@@ -256,11 +260,11 @@ struct NotchLLMUsageView: View {
                     Capsule().fill(gaugeTint(limit.fraction)).frame(width: max(4, geo.size.width * limit.fraction))
                 }
             }
-            .frame(height: 6)
+            .frame(height: prominent ? 10 : 6)
             HStack {
-                Text("\(usedPct)% used").font(.caption2).monospacedDigit()
+                Text("\(usedPct)% used").font(prominent ? .callout.weight(.semibold) : .caption2).monospacedDigit()
                 Spacer()
-                Text("\(leftPct)% left").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                Text("\(leftPct)% left").font(prominent ? .callout : .caption2).foregroundStyle(.secondary).monospacedDigit()
             }
         }
     }

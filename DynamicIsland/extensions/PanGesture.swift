@@ -82,6 +82,7 @@ private struct ScrollMonitor: NSViewRepresentable {
         /// from the sides.
         private let verticalEdgeInset: CGFloat = 4
         private var lastEventTimestamp: TimeInterval = 0
+        private var wheelEndWorkItem: DispatchWorkItem?
 
         init(direction: PanDirection, threshold: CGFloat, action: @escaping (CGFloat, NSEvent.Phase) -> Void) {
             self.direction = direction
@@ -103,6 +104,8 @@ private struct ScrollMonitor: NSViewRepresentable {
         }
 
         func removeMonitor() {
+            wheelEndWorkItem?.cancel()
+            wheelEndWorkItem = nil
             if let monitor = monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
@@ -120,16 +123,17 @@ private struct ScrollMonitor: NSViewRepresentable {
         private func handleScroll(_ event: NSEvent) {
             guard lastEventTimestamp != event.timestamp else { return }
             lastEventTimestamp = event.timestamp
-            guard isCursorNearObservedView(using: event) else { return }
 
-            if event.phase == .ended || event.momentumPhase == .ended {
-                if active {
-                    action(accumulated.magnitude, .ended)
-                } else {
-                    action(0, .ended)
-                }
-                active = false
-                accumulated = 0
+            // A gesture can finish outside the view that started it. Process
+            // completion before hit-testing so its preview always gets cleared.
+            if event.phase.contains(.ended) || event.phase.contains(.cancelled)
+                || event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
+                finishScroll()
+                return
+            }
+
+            guard isCursorNearObservedView(using: event) else {
+                finishScroll()
                 return
             }
 
@@ -145,6 +149,10 @@ private struct ScrollMonitor: NSViewRepresentable {
             // carried it now needs a slightly longer swipe.
             guard event.momentumPhase.isEmpty else { return }
 
+            if event.phase.contains(.began) {
+                finishScroll()
+            }
+
             let s = direction.signed(deltaX: event.scrollingDeltaX, deltaY: event.scrollingDeltaY)
             guard s.magnitude > noiseThreshold else { return }
             accumulated = s > 0 ? accumulated + s : 0
@@ -154,6 +162,29 @@ private struct ScrollMonitor: NSViewRepresentable {
                 action(accumulated.magnitude, .began)
             } else if active {
                 action(accumulated.magnitude, .changed)
+            }
+
+            // A mouse wheel has no began/ended phases. End its preview after
+            // the last tick instead of leaving a partial close permanently blurred.
+            wheelEndWorkItem?.cancel()
+            wheelEndWorkItem = nil
+            if event.phase.isEmpty {
+                let workItem = DispatchWorkItem { [weak self] in
+                    self?.finishScroll()
+                }
+                wheelEndWorkItem = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: workItem)
+            }
+        }
+
+        private func finishScroll() {
+            wheelEndWorkItem?.cancel()
+            wheelEndWorkItem = nil
+            let wasActive = active
+            active = false
+            accumulated = 0
+            if wasActive {
+                action(0, .ended)
             }
         }
 

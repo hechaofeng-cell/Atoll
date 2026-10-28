@@ -41,6 +41,7 @@ struct ContentView: View {
     @Default(.enableLyrics) private var enableLyrics
     @EnvironmentObject var vm: DynamicIslandViewModel
     @EnvironmentObject var webcamManager: WebcamManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ObservedObject var coordinator = DynamicIslandViewCoordinator.shared
     @ObservedObject var musicManager = MusicManager.shared
@@ -64,13 +65,19 @@ struct ContentView: View {
     @ObservedObject var localSendService = LocalSendService.shared
     @State private var downloadManager = DownloadManager.shared
     @ObservedObject var shelfState = ShelfStateViewModel.shared
-    
+    @ObservedObject var codexTaskObserver = CodexTaskObserver.shared
+
+    @Default(.showCollapsedStats) var showCollapsedStats
     @Default(.enableStatsFeature) var enableStatsFeature
     @Default(.showCpuGraph) var showCpuGraph
     @Default(.showMemoryGraph) var showMemoryGraph
     @Default(.showGpuGraph) var showGpuGraph
     @Default(.showNetworkGraph) var showNetworkGraph
     @Default(.showDiskGraph) var showDiskGraph
+    @Default(.showSensorsGraph) var showSensorsGraph
+    @Default(.showBatteryGraph) var showBatteryGraph
+    @Default(.showBluetoothGraph) var showBluetoothGraph
+    @Default(.showClockGraph) var showClockGraph
     @Default(.enableReminderLiveActivity) var enableReminderLiveActivity
     @Default(.enableTimerFeature) var enableTimerFeature
     @Default(.timerDisplayMode) var timerDisplayMode
@@ -107,7 +114,44 @@ struct ContentView: View {
     @Default(.fullBatteryHUDStyle) var fullBatteryHUDStyle
     
     // Dynamic sizing based on view type and graph count with smooth transitions
+    private var isCodexIndicatorVisible: Bool {
+        Defaults[.showCodexTaskIndicator]
+            && codexTaskObserver.isIndicatorVisible
+            && !lockScreenManager.isLocked
+            && (vm.isExternalFullscreen || vm.notchState == .open || !vm.hideOnClosed)
+    }
+
+    private var codexWingInset: CGFloat {
+        vm.notchState == .closed && isCodexIndicatorVisible ? CodexTaskIndicatorLayout.inset(isBuiltIn: isBuiltInScreen) : 0
+    }
+
+    private var isBuiltInScreen: Bool {
+        guard let screen = NSScreen.screens.first(where: { $0.localizedName == currentScreenName }),
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+        return CGDisplayIsBuiltin(CGDirectDisplayID(number.uint32Value)) != 0
+    }
+
+    private var idleClosedSurfaceWidth: CGFloat {
+        isBuiltInScreen
+            ? CodexTaskIndicatorLayout.idleSurfaceWidth(physicalWidth: physicalNotchWidth, fallbackWidth: vm.closedNotchSize.width)
+            : vm.closedNotchSize.width
+    }
+
+    private var physicalNotchWidth: CGFloat {
+        let screen = NSScreen.screens.first { $0.localizedName == currentScreenName } ?? NSScreen.main
+        guard let screen, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea else { return 0 }
+        return screen.frame.width - left.width - right.width
+    }
+
     var dynamicNotchSize: CGSize {
+        if vm.isExternalFullscreen { return CodexTaskIndicatorLayout.fullscreenSurfaceSize }
+        return CodexTaskIndicatorLayout.reservedSize(
+            from: dynamicBaseNotchSize,
+            isVisible: codexWingInset > 0, isBuiltIn: isBuiltInScreen
+        )
+    }
+
+    private var dynamicBaseNotchSize: CGSize {
         let baseSize = Defaults[.enableMinimalisticUI] ? minimalisticOpenNotchSize(isDynamicIslandMode: isDynamicIslandMode) : openNotchSize
 
         if isConnectivityHUDVisible,
@@ -185,10 +229,18 @@ struct ContentView: View {
             }
         }
         
+        if closedStatsVisible {
+            return CGSize(width: StatsCompactSummaryLayout.surfaceWidth, height: baseSize.height)
+        }
+
         if coordinator.currentView == .timer {
             return CGSize(width: baseSize.width, height: 250) // Extra height for timer presets
         }
-        
+
+        if coordinator.currentView == .llmUsage {
+            return codexUsageAdjustedNotchSize(from: baseSize, isUsageTabActive: true)
+        }
+
         if coordinator.currentView == .notes {
             let preferredHeight = coordinator.notesLayoutState.preferredHeight
             let resolvedHeight = max(baseSize.height, preferredHeight)
@@ -658,9 +710,20 @@ struct ContentView: View {
             // Connectivity HUD metrics already describe the complete surface.
             // Applying the regular closed-notch inset here makes that surface
             // wider than both the root view and its NSWindow, clipping both sides.
-            .padding(.horizontal, isConnectivityHUDVisible ? 0 : notchHorizontalPadding)
+            .padding(.horizontal, isConnectivityHUDVisible ? 0 : (closedStatsVisible ? StatsCompactSummaryLayout.horizontalPadding : notchHorizontalPadding))
             .padding([.horizontal, .bottom], vm.notchState == .open ? 12 : 0)
+            .frame(minWidth: codexWingInset > 0 && !closedStatsVisible ? max(vm.closedNotchSize.width, physicalNotchWidth) : nil)
+            .padding(.horizontal, codexWingInset)
             .background(.black)
+            // Put the badge in a reserved wing, outside the physical camera
+            // and outside any existing music/timer/recording content.
+            .overlay(alignment: .trailing) {
+                if codexWingInset > 0 {
+                    CodexTaskDot()
+                        .frame(width: CodexTaskIndicatorLayout.badgeWidth)
+                        .padding(.trailing, CodexTaskIndicatorLayout.outerPadding)
+                }
+            }
             .clipShape(resolvedClipShape)
             // Keep the anti-gap fill outside the clipped notch. The window sits
             // this far above screen.maxY, so placing the spacer after clipShape
@@ -717,6 +780,8 @@ struct ContentView: View {
                     }
                     .onTapGesture {
                         guard !isConnectivityHUDVisible else { return }
+                        guard !vm.isStatsPopoverActive else { return }
+                        if closedStatsVisible { coordinator.currentView = .stats }
                         guard !recordingOpenGestureLocked else { return }
                         if handleClosedMusicWaveformTapIfNeeded() {
                             return
@@ -753,7 +818,13 @@ struct ContentView: View {
                 ? -(vm.closedNotchSize.height + pillTopOffset + currentShadowPadding + 10)
                 : 0
             )
+            .onChange(of: showCollapsedStats) { _, enabled in
+                if enabled { hoverTask?.cancel(); stopHoverClickMonitor() }
+                syncStatsMonitoring()
+            }
+            .onChange(of: enableStatsFeature) { _, _ in syncStatsMonitoring() }
             .onAppear(perform: {
+                syncStatsMonitoring()
                 if coordinator.firstLaunch && !isConnectivityHUDVisible {
                     // Single open during first launch; closeHello() handles the timed close.
                     runAfter(1) {
@@ -762,6 +833,7 @@ struct ContentView: View {
                 }
             })
             .onChange(of: vm.notchState) { _, newState in
+                resetGestureProgress()
                 // Update smart monitoring based on notch state
                 if enableStatsFeature {
                     let currentViewString = coordinator.currentView == .stats ? "stats" : "other"
@@ -858,7 +930,31 @@ struct ContentView: View {
 
     private var rootBodyView: some View {
         ZStack(alignment: .top) {
-            configuredMainLayout
+            if vm.isExternalFullscreen {
+                if isCodexIndicatorVisible {
+                    CodexTaskDot(compact: true)
+                        .frame(width: 24, height: 24)
+                        .background {
+                            Circle().fill(.black.opacity(0.72)).frame(width: 16, height: 16)
+                        }
+                        .padding(.top, 4)
+                }
+            } else {
+                configuredMainLayout
+            }
+            if !vm.isExternalFullscreen && isBuiltInScreen && vm.notchState == .closed && isCodexIndicatorVisible {
+                // Keep the status light outside the notch clip and camera housing.
+                // It has its own hit target without widening the black surface.
+                CodexTaskDot(compact: true)
+                    .frame(width: CodexTaskIndicatorLayout.detachedBadgeSize, height: CodexTaskIndicatorLayout.detachedBadgeSize)
+                    .background {
+                        Circle().fill(.black.opacity(0.72)).frame(width: 16, height: 16)
+                    }
+                    .offset(
+                        x: CodexTaskIndicatorLayout.detachedBadgeOffset(surfaceWidth: max(idleClosedSurfaceWidth, closedContentWidth + notchHorizontalPadding * 2)),
+                        y: max(0, (vm.effectiveClosedNotchHeight - CodexTaskIndicatorLayout.detachedBadgeSize) / 2) + notchTopScreenBleedAmount
+                    )
+            }
         }
         .frame(
             maxWidth: (dynamicNotchSize.width + (vm.notchState == .open ? 24 : 0) + (isDynamicIslandMode ? dynamicIslandShadowInset * 2 : 0)).rounded(),
@@ -893,6 +989,7 @@ struct ContentView: View {
                 }
                 enqueueMusicControlWindowSync(forceRefresh: true)
                 startHiddenEdgeHoverPolling()
+                codexTaskObserver.start()
                 // Deterministic teardown for borderless panels (`.onDisappear` is
                 // unreliable); the window-cleanup path calls this before closing.
                 vm.onViewTeardown = { performViewTeardown() }
@@ -1047,8 +1144,30 @@ struct ContentView: View {
             contentWidth: closedContentWidth,
             screenFrame: screenFrame,
             menusRightEdge: menusRightEdge,
-            gap: MenuBarLayout.clearanceGap
+            gap: MenuBarLayout.clearanceGap,
+            preservesPhysicalNotch: isBuiltInScreen && closedStatsMusicVisible
         )
+    }
+
+    private var closedStatsVisible: Bool {
+        StatsCompactSummaryLayout.showsSummary(
+            isBuiltIn: !StatsCompactSummaryLayout.isExternalScreen(named: currentScreenName),
+            isClosed: vm.notchState == .closed, enabled: enableStatsFeature && showCollapsedStats,
+            hasActiveMedia: closedStatsMusicVisible)
+            && !isCurrentScreenExpansionVisible && !isConnectivityHUDVisible
+            && !isSneakPeekVisibleOnCurrentScreen && !capsLockManager.isCapsLockActive
+            && !vm.hideOnClosed && !lockScreenManager.isLocked && !coordinator.firstLaunch
+    }
+
+    private var closedStatsMusicVisible: Bool {
+        let hasMetadata = !musicManager.songTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !musicManager.artistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return closedMusicPairingEligible(hasActiveMusicSnapshot: musicManager.isPlaying || (!musicManager.isPlayerIdle && hasMetadata))
+    }
+
+    private func syncStatsMonitoring() {
+        statsManager.updateMonitoringState(notchIsOpen: vm.notchState == .open,
+                                           currentView: coordinator.currentView == .stats ? "stats" : "other")
     }
 
     @ViewBuilder
@@ -1132,6 +1251,8 @@ struct ContentView: View {
                       } else if vm.notchState == .closed && capsLockManager.isCapsLockActive && Defaults[.enableCapsLockIndicator] && !vm.hideOnClosed && !lockScreenManager.isLocked {
                           InlineHUD(type: .constant(.capsLock), value: .constant(1.0), icon: .constant(""), hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
                               .transition(AnyTransition.move(edge: .trailing).combined(with: .opacity))
+                      } else if closedStatsVisible {
+                          StatsCompactSummary(height: vm.effectiveClosedNotchHeight)
                       } else if canShowMusicDuringExpansion && musicPairingEligible {
                           MusicLiveActivity(secondary: musicSecondary)
                               .id("closed-music-live-activity")
@@ -1166,13 +1287,15 @@ struct ContentView: View {
                       } else if !coordinator.expandingView.show && vm.notchState == .closed && !shelfState.isEmpty && !vm.hideOnClosed && !lockScreenManager.isLocked && !enableMinimalisticUI {
                           ShelfInlineLiveActivity()
                               .transition(.opacity.animation(.smooth(duration: 0.25)))
+                      } else if isBuiltInScreen && vm.notchState == .closed {
+                          Color.clear.frame(width: max(0, idleClosedSurfaceWidth - notchHorizontalPadding * 2), height: vm.effectiveClosedNotchHeight)
                       } else if !isCurrentScreenExpansionVisible && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace] && !vm.hideOnClosed  {
                           DynamicIslandFaceAnimation().animation(.interactiveSpring, value: musicManager.isPlayerIdle)
                       } else if vm.notchState == .open {
                           DynamicIslandHeader()
                               .frame(height: (Defaults[.enableMinimalisticUI] && isDynamicIslandMode) ? nil : max(24, vm.effectiveClosedNotchHeight))
                        } else {
-                           Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
+                           Rectangle().fill(.clear).frame(width: isBuiltInScreen ? max(0, idleClosedSurfaceWidth - notchHorizontalPadding * 2) : vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
                        }
                       
                       if isSneakPeekVisibleOnCurrentScreen {
@@ -1281,7 +1404,16 @@ struct ContentView: View {
               .offset(x: isConnectivityHUDVisible ? 0 : menuBarClearanceOffset)
               .animation(.smooth(duration: 0.25), value: menuBarClearanceOffset)
               .zIndex(2)
-              
+
+              if vm.notchState == .open && isCodexIndicatorVisible {
+                  HStack {
+                      Spacer()
+                      CodexTaskDot()
+                      Spacer()
+                  }
+                  .frame(height: 24)
+              }
+
               ZStack {
                   if vm.notchState == .open {
                       Group {
@@ -1434,6 +1566,9 @@ struct ContentView: View {
                         .clipped()
                         .matchedGeometryEffect(id: "albumArt", in: albumArtNamespace)
                         .albumArtFlip(angle: musicManager.flipAngle)
+                        .scaleEffect(musicManager.isPlaying ? 1 : 0.86)
+                        .opacity(musicManager.isPlaying ? 1 : 0.72)
+                        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.78), value: musicManager.isPlaying)
                     albumArtBadge(for: secondary, badgeSize: badgeDisplaySize)
                         .offset(x: badgeOffset.width, y: badgeOffset.height)
                         .id(secondary?.id ?? "music-badge")
@@ -1759,6 +1894,7 @@ struct ContentView: View {
         if useMusicVisualizer || forceSpectrum {
             Rectangle()
                 .fill((Defaults[.coloredSpectrogram] ? Color(nsColor: musicManager.avgColor) : Color.gray).spectrogramGradient())
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: musicManager.avgColor)
                 .frame(width: 50, alignment: .center)
                 .matchedGeometryEffect(id: "spectrum", in: albumArtNamespace)
                 .mask {
@@ -2211,6 +2347,7 @@ struct ContentView: View {
         guard Defaults[.openNotchOnHover] else { return }
         guard !isConnectivityHUDVisible else { return }
         guard !recordingLiveActivityVisibleOnClosedNotch else { return }
+        guard !closedStatsVisible else { return }
         guard hoverClickMonitor == nil else { return }
 
         let handleClick: @Sendable () -> Void = { [weak vm, weak lockScreenManager] in
@@ -2314,6 +2451,7 @@ struct ContentView: View {
             }
             removeStickyTerminalClickMonitor()
         } else {
+            resetGestureProgress()
             stopHoverClickMonitor()
             if isHoveringClosedMusicWaveformControl {
                 withAnimation(.smooth(duration: 0.16)) {
@@ -2337,6 +2475,7 @@ struct ContentView: View {
                 !isSneakPeekVisibleOnCurrentScreen,
                 !isConnectivityHUDVisible,
                 !recordingLiveActivityVisibleOnClosedNotch,
+                !closedStatsVisible,
                 (Defaults[.openNotchOnHover] || shouldFocusTimerTab) else { return }
 
             hoverTask = Task {
@@ -2350,6 +2489,8 @@ struct ContentView: View {
                           !self.recordingLiveActivityVisibleOnClosedNotch,
                           !self.isSneakPeekVisibleOnCurrentScreen,
                           !self.isConnectivityHUDVisible,
+                          !self.closedStatsVisible,
+                          !self.vm.isStatsPopoverActive,
                           !self.coordinator.isHoverOpenSuppressed else { return }
 
                     if shouldFocusTimerTab {
@@ -2495,13 +2636,17 @@ struct ContentView: View {
         if showGpuGraph { enabledCount += 1 }
         if showNetworkGraph { enabledCount += 1 }
         if showDiskGraph { enabledCount += 1 }
+        if showSensorsGraph { enabledCount += 1 }
+        if showBatteryGraph { enabledCount += 1 }
+        if showBluetoothGraph { enabledCount += 1 }
+        if showClockGraph { enabledCount += 1 }
         return enabledCount
     }
 
     private func statsRowCount() -> Int {
         let count = enabledStatsGraphCount()
         if count == 0 { return 0 }
-        return count <= 3 ? 1 : 2
+        return systemStatsRowCount(for: count)
     }
 
     private func currentExtensionTabPayload() -> ExtensionNotchExperiencePayload? {
@@ -2593,17 +2738,15 @@ struct ContentView: View {
     }
 
     private func handleOpenScrollGesture(translation: CGFloat, phase: NSEvent.Phase) {
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            resetGestureProgress()
+            return
+        }
         guard vm.notchState == .closed else { return }
         guard !recordingOpenGestureLocked else { return }
 
         withAnimation(.smooth) {
             gestureProgress = (translation / Defaults[.gestureSensitivity]) * 20
-        }
-
-        if phase == .ended {
-            withAnimation(.smooth) {
-                gestureProgress = .zero
-            }
         }
 
         if translation > Defaults[.gestureSensitivity] {
@@ -2622,16 +2765,16 @@ struct ContentView: View {
     }
 
     private func handleCloseScrollGesture(translation: CGFloat, phase: NSEvent.Phase) {
+        // Cleanup must still run if the calendar or another scrollable control
+        // started consuming the gesture after the close preview appeared.
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            resetGestureProgress()
+            return
+        }
         guard vm.notchState == .open, !vm.isHoveringCalendar, !vm.isScrollGestureActive else { return }
 
         withAnimation(.smooth) {
             gestureProgress = (translation / Defaults[.gestureSensitivity]) * -20
-        }
-
-        if phase == .ended {
-            withAnimation(.smooth) {
-                gestureProgress = .zero
-            }
         }
 
         if translation > Defaults[.gestureSensitivity] {
@@ -2644,6 +2787,13 @@ struct ContentView: View {
             if Defaults[.enableHaptics] {
                 triggerHapticIfAllowed()
             }
+        }
+    }
+
+    private func resetGestureProgress() {
+        guard gestureProgress != .zero else { return }
+        withAnimation(.smooth) {
+            gestureProgress = .zero
         }
     }
 

@@ -43,6 +43,8 @@ struct CPUStatsDetailView: View {
                     )
                 }
 
+                StatsHistoryCard(values: statsManager.cpuHistory, color: .blue, ceiling: 100)
+
                 StatsCard(title: String(localized: "Top Processes")) {
                     CPUProcessList(processes: topProcesses, accentColor: userColor)
                 }

@@ -82,11 +82,14 @@ class RealTimeAudioSpectrum: NSView {
     }
 
     private func startAnimating() {
-        guard animationTimer == nil else { return }
+        guard window != nil, animationTimer == nil else { return }
+        updateBarsFromAudio()
         // Use a timer at ~30fps for smooth animation
-        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0/30.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0/30.0, repeats: true) { [weak self] _ in
             self?.updateBarsFromAudio()
         }
+        animationTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
     
     private func stopAnimating() {
@@ -128,6 +131,7 @@ class RealTimeAudioSpectrum: NSView {
     }
     
     func setPlaying(_ playing: Bool) {
+        guard isPlaying != playing else { return }
         isPlaying = playing
         if isPlaying {
             startAnimating()

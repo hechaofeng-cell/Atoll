@@ -20,13 +20,14 @@ import Defaults
 /// Unified audio visualizer view that switches between real-time and animated based on user preference
 struct AudioVisualizerView: View {
     @Binding var isPlaying: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Default(.enableRealTimeWaveform) private var enableRealTimeWaveform
     
     var body: some View {
         if enableRealTimeWaveform {
-            RealTimeAudioSpectrumView(isPlaying: $isPlaying)
+            RealTimeAudioSpectrumView(isPlaying: .constant(isPlaying && !reduceMotion))
         } else {
-            AudioSpectrumView(isPlaying: $isPlaying)
+            AudioSpectrumView(isPlaying: .constant(isPlaying && !reduceMotion))
         }
     }
 }

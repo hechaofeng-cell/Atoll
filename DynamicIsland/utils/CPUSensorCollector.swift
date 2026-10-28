@@ -55,14 +55,14 @@ final class CPUSensorCollector {
 
     func readTemperature() -> CPUTemperatureMetrics {
         let platform = hardware.platform
-        if let value = primaryTemperatureKeyCandidates.compactMap({ SMC.shared.getValue($0) }).first(where: { $0 < 110 }) {
+        if let value = primaryTemperatureKeyCandidates.compactMap({ SMC.shared.getValue($0, logErrors: false) }).first(where: { $0.isFinite && $0 > 0 && $0 < 110 }) {
             return CPUTemperatureMetrics(celsius: value)
         }
         let list = temperatureFallbackKeys(for: platform)
         var total: Double = 0
         var count: Double = 0
         for key in list {
-            if let value = SMC.shared.getValue(key), value < 110 {
+            if let value = SMC.shared.getValue(key, logErrors: false), value.isFinite, value > 0, value < 110 {
                 total += value
                 count += 1
             }

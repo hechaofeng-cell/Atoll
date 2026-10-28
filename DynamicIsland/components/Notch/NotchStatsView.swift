@@ -67,6 +67,11 @@ struct NotchStatsView: View {
     @Default(.showGpuGraph) var showGpuGraph
     @Default(.showNetworkGraph) var showNetworkGraph
     @Default(.showDiskGraph) var showDiskGraph
+    @Default(.showSensorsGraph) var showSensorsGraph
+    @Default(.showBatteryGraph) var showBatteryGraph
+    @Default(.showBluetoothGraph) var showBluetoothGraph
+    @Default(.showClockGraph) var showClockGraph
+    @State private var selectedModule: SystemStatsModule?
     @State private var showingCPUPopover = false
     @State private var showingMemoryPopover = false
     @State private var showingGPUPopover = false
@@ -146,6 +151,10 @@ struct NotchStatsView: View {
             ))
         }
 
+        if showSensorsGraph { graphs.append(ModuleGraphData(module: .sensors)) }
+        if showBatteryGraph { graphs.append(ModuleGraphData(module: .battery)) }
+        if showBluetoothGraph { graphs.append(ModuleGraphData(module: .bluetooth)) }
+        if showClockGraph { graphs.append(ModuleGraphData(module: .clock)) }
         return graphs
     }
 
@@ -154,52 +163,13 @@ struct NotchStatsView: View {
     var statsGridLayout: some View {
         let graphCount = availableGraphs.count
 
-        if graphCount <= 3 {
-            // 1-3 graphs: Single row with equal spacing
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: graphCount),
-                spacing: 12
-            ) {
-                ForEach(0..<graphCount, id: \.self) { index in
-                    graphViewForIndex(index)
-                }
-            }
-        } else if graphCount == 4 {
-            // 4 graphs: two rows (2x2) without a collapsible expansion
-            VStack(spacing: statsGridSpacingHeight) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2),
-                    spacing: 12
-                ) {
-                    ForEach(0..<2, id: \.self) { index in
-                        graphViewForIndex(index)
-                    }
-                }
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2),
-                    spacing: 12
-                ) {
-                    ForEach(2..<graphCount, id: \.self) { index in
-                        graphViewForIndex(index)
-                    }
-                }
-            }
-        } else {
-            // 5 graphs: First row 3 graphs, second row 2 graphs (half-width each)
-            VStack(spacing: statsGridSpacingHeight) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
-                    spacing: 8
-                ) {
-                    ForEach(0..<3, id: \.self) { index in
-                        graphViewForIndex(index)
-                    }
-                }
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2),
-                    spacing: 8
-                ) {
-                    ForEach(3..<graphCount, id: \.self) { index in
+        let rows = systemStatsRowCount(for: graphCount)
+        VStack(spacing: statsGridSpacingHeight) {
+            ForEach(0..<rows, id: \.self) { row in
+                let columns = graphCount == 4 ? 2 : min(3, graphCount - row * 3)
+                let start = graphCount == 4 ? row * 2 : row * 3
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 8) {
+                    ForEach(start..<min(start + columns, graphCount), id: \.self) { index in
                         graphViewForIndex(index)
                     }
                 }
@@ -211,7 +181,12 @@ struct NotchStatsView: View {
     private func graphViewForIndex(_ index: Int) -> some View {
         let graphData = availableGraphs[index]
 
-        if let rankingType = rankingTypeForGraph(graphData) {
+        if let moduleData = graphData as? ModuleGraphData {
+            Button { selectedModule = moduleData.module } label: {
+                ModuleStatsCard(module: moduleData.module)
+            }
+            .buttonStyle(.plain)
+        } else if let rankingType = rankingTypeForGraph(graphData) {
             Button(action: {
                 handleGraphClick(for: graphData)
             }) {
@@ -364,6 +339,10 @@ struct NotchStatsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .popover(item: $selectedModule) { module in
+            SystemStatsModulePopover(module: module)
+        }
+        .onChange(of: selectedModule) { _, _ in updateStatsPopoverState() }
         .onAppear {
             // Note: Smart monitoring will handle starting/stopping based on notch state and current view
         }
@@ -405,7 +384,7 @@ struct NotchStatsView: View {
         }
     }
     private func updateStatsPopoverState() {
-        let anyPopoverOpen = showingCPUPopover || showingMemoryPopover || showingGPUPopover || showingNetworkPopover || showingDiskPopover
+        let anyPopoverOpen = selectedModule != nil || showingCPUPopover || showingMemoryPopover || showingGPUPopover || showingNetworkPopover || showingDiskPopover
         let newState = anyPopoverOpen
         if vm.isStatsPopoverActive != newState {
             vm.isStatsPopoverActive = newState
@@ -446,8 +425,8 @@ struct UnifiedStatsCard: View {
             Group {
                 if let singleData = graphData as? SingleGraphData {
                     Text(singleData.value)
-                        .font(.caption) // Match boring.notch font size
-                        .fontWeight(.bold)
+                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
                 } else if let dualData = graphData as? DualGraphData {
@@ -468,7 +447,7 @@ struct UnifiedStatsCard: View {
                     }
                 }
             }
-            .frame(height: 18) // Fixed height for the values section
+            .frame(height: 26)
             
             // Graph section - adapts based on graph type
             Group {
@@ -519,12 +498,13 @@ struct MiniGraph: View {
     var body: some View {
         GeometryReader { geometry in
             let maxValue = data.max() ?? 1.0
-            let normalizedData = maxValue > 0 ? data.map { $0 / maxValue } : data
+            let samples = data.count == 1 ? data + data : data
+            let normalizedData = maxValue > 0 ? samples.map { $0 / maxValue } : samples
             
             Path { path in
                 guard !normalizedData.isEmpty else { return }
                 
-                let stepX = geometry.size.width / CGFloat(normalizedData.count - 1)
+                let stepX = geometry.size.width / CGFloat(max(normalizedData.count - 1, 1))
                 
                 for (index, value) in normalizedData.enumerated() {
                     let x = CGFloat(index) * stepX
@@ -543,7 +523,7 @@ struct MiniGraph: View {
             Path { path in
                 guard !normalizedData.isEmpty else { return }
                 
-                let stepX = geometry.size.width / CGFloat(normalizedData.count - 1)
+                let stepX = geometry.size.width / CGFloat(max(normalizedData.count - 1, 1))
                 
                 path.move(to: CGPoint(x: 0, y: geometry.size.height))
                 
@@ -581,8 +561,10 @@ struct DualQuadrantGraph: View {
             let maxNegative = negativeData.max() ?? 1.0
             let maxValue = max(maxPositive, maxNegative)
             
-            let normalizedPositive = maxValue > 0 ? positiveData.map { $0 / maxValue } : positiveData
-            let normalizedNegative = maxValue > 0 ? negativeData.map { $0 / maxValue } : negativeData
+            let positiveSamples = positiveData.count == 1 ? positiveData + positiveData : positiveData
+            let negativeSamples = negativeData.count == 1 ? negativeData + negativeData : negativeData
+            let normalizedPositive = maxValue > 0 ? positiveSamples.map { $0 / maxValue } : positiveSamples
+            let normalizedNegative = maxValue > 0 ? negativeSamples.map { $0 / maxValue } : negativeSamples
             
             let centerY = geometry.size.height / 2
             
@@ -598,7 +580,7 @@ struct DualQuadrantGraph: View {
                 Path { path in
                     guard !normalizedPositive.isEmpty else { return }
                     
-                    let stepX = geometry.size.width / CGFloat(normalizedPositive.count - 1)
+                    let stepX = geometry.size.width / CGFloat(max(normalizedPositive.count - 1, 1))
                     
                     for (index, value) in normalizedPositive.enumerated() {
                         let x = CGFloat(index) * stepX
@@ -617,7 +599,7 @@ struct DualQuadrantGraph: View {
                 Path { path in
                     guard !normalizedPositive.isEmpty else { return }
                     
-                    let stepX = geometry.size.width / CGFloat(normalizedPositive.count - 1)
+                    let stepX = geometry.size.width / CGFloat(max(normalizedPositive.count - 1, 1))
                     
                     path.move(to: CGPoint(x: 0, y: centerY))
                     
@@ -642,7 +624,7 @@ struct DualQuadrantGraph: View {
                 Path { path in
                     guard !normalizedNegative.isEmpty else { return }
                     
-                    let stepX = geometry.size.width / CGFloat(normalizedNegative.count - 1)
+                    let stepX = geometry.size.width / CGFloat(max(normalizedNegative.count - 1, 1))
                     
                     for (index, value) in normalizedNegative.enumerated() {
                         let x = CGFloat(index) * stepX
@@ -661,7 +643,7 @@ struct DualQuadrantGraph: View {
                 Path { path in
                     guard !normalizedNegative.isEmpty else { return }
                     
-                    let stepX = geometry.size.width / CGFloat(normalizedNegative.count - 1)
+                    let stepX = geometry.size.width / CGFloat(max(normalizedNegative.count - 1, 1))
                     
                     path.move(to: CGPoint(x: 0, y: centerY))
                     

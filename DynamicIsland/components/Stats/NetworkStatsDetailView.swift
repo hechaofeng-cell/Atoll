@@ -21,7 +21,7 @@ import SwiftUI
 struct NetworkStatsDetailView: View {
     @ObservedObject private var statsManager = StatsManager.shared
     
-    private let downloadColor = Color.orange
+    private let downloadColor = Color.blue
     private let uploadColor = Color.red
     private let cardBackground = Color(nsColor: .windowBackgroundColor).opacity(0.65)
     
@@ -41,6 +41,13 @@ struct NetworkStatsDetailView: View {
                     )
                 }
                 
+                StatsHistoryCard(values: statsManager.networkDownloadHistory, color: downloadColor, secondaryValues: statsManager.networkUploadHistory, secondaryColor: uploadColor)
+
+                StatsCard(title: String(localized: "Top Processes")) {
+                    ProcessIOList(processes: statsManager.networkProcesses,
+                                  incomingLabel: String(localized: "Download"), outgoingLabel: String(localized: "Upload"))
+                }
+
                 StatsCard(title: String(localized: "Interfaces"), padding: 16, background: cardBackground, cornerRadius: 12) {
                     NetworkInterfacesCard(
                         interfaces: statsManager.networkInterfaces,
@@ -49,6 +56,12 @@ struct NetworkStatsDetailView: View {
                     )
                 }
                 
+                StatsCard(title: String(localized: "Connection Details")) {
+                    NetworkLinkDetailsView(details: statsManager.networkLink)
+                }
+
+
+
                 StatsCard(title: String(localized: "Session Totals"), padding: 16, background: cardBackground, cornerRadius: 12) {
                     NetworkTotalsView(totals: statsManager.networkTotals, downloadColor: downloadColor, uploadColor: uploadColor)
                 }
@@ -85,8 +98,8 @@ private struct NetworkOverview: View {
                 Text(StatsFormatting.throughput(download))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundColor(.primary)
-                DetailRow(color: downloadColor.opacity(0.6), label: "Average", value: StatsFormatting.throughput(avgDownload))
-                DetailRow(color: downloadColor.opacity(0.45), label: "Peak", value: StatsFormatting.throughput(peakDownload))
+                DetailRow(color: downloadColor.opacity(0.6), label: String(localized: "Average"), value: StatsFormatting.throughput(avgDownload))
+                DetailRow(color: downloadColor.opacity(0.45), label: String(localized: "Peak"), value: StatsFormatting.throughput(peakDownload))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             
@@ -269,5 +282,33 @@ private struct NetworkInterfaceRow: View {
     private func formattedBytes(_ megabytes: Double) -> String {
         let bytes = UInt64(max(megabytes, 0) * 1_048_576)
         return StatsFormatting.bytes(bytes)
+    }
+}
+
+private struct NetworkLinkDetailsView: View {
+    let details: NetworkLinkDetails
+    var body: some View {
+        VStack(spacing: 8) {
+            row(String(localized: "Primary Interface"), details.interface ?? "—")
+            row(String(localized: "Router"), details.router ?? "—")
+            row(String(localized: "DNS"), details.dns.isEmpty ? "—" : details.dns.joined(separator: ", "))
+            if details.isWiFi {
+                row(String(localized: "Wi-Fi Network"), details.ssid ?? String(localized: "Unavailable"))
+                row(String(localized: "Signal"), details.rssi.map { "\($0) dBm" } ?? "—")
+                row(String(localized: "Noise"), details.noise.map { "\($0) dBm" } ?? "—")
+                row(String(localized: "Channel"), details.channel.map(String.init) ?? "—")
+                row(String(localized: "Link Rate"), details.transmitRate.map { String(format: "%.0f Mbps", $0) } ?? "—")
+                if details.ssid == nil {
+                    Text("macOS may require Location access to show the Wi-Fi network name.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(title)
+            Spacer()
+            Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing).textSelection(.enabled)
+        }.font(.caption)
     }
 }

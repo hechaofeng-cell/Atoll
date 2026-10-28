@@ -70,4 +70,21 @@ final class MenuBarClearanceTests: XCTestCase {
         XCTAssertEqual(offset(contentWidth: 300, menusEnd: 2850, screen: external), 18)
         XCTAssertEqual(offset(contentWidth: 300, menusEnd: 2000, screen: external), 0)
     }
+
+    func testPrimaryMenusDoNotDisplaceABuiltInDisplayToTheLeft() {
+        let builtIn = CGRect(x: -1470, y: 196, width: 1470, height: 956)
+        XCTAssertEqual(offset(contentWidth: 315, menusEnd: 606, screen: builtIn), 0)
+    }
+
+    func testMenusOnADisplayToTheRightDoNotDisplacePrimaryContent() {
+        XCTAssertEqual(offset(contentWidth: 300, menusEnd: 2300), 0)
+    }
+
+    func testMusicWingsStayAlignedToThePhysicalNotchDespiteOverlappingMenus() {
+        XCTAssertEqual(MenuBarLayout.clearanceOffset(
+            contentWidth: 300, screenFrame: screen, menusRightEdge: 720,
+            gap: gap, preservesPhysicalNotch: true
+        ), 0)
+        XCTAssertEqual(offset(contentWidth: 300, menusEnd: 720), 23)
+    }
 }

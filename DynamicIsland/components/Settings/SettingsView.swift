@@ -59,6 +59,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     case battery
     case stats
     case clipboard
+    case windowSwitcher
     case screenAssistant
     case colorPicker
     case downloads
@@ -77,7 +78,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .media, .liveActivities, .lockScreen, .devices:                 return .mediaAndDisplay
         case .hudAndOSD, .battery:                                           return .system
         case .timer, .calendar, .notes:                                      return .productivity
-        case .clipboard, .screenAssistant, .colorPicker, .shelf,
+        case .clipboard, .windowSwitcher, .screenAssistant, .colorPicker, .shelf,
              .downloads, .shortcuts:                                         return .utilities
         case .stats, .terminal:                                              return .developer
         case .extensions:                                                    return .integrations
@@ -100,6 +101,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .battery: return String(localized: "Battery")
         case .stats: return String(localized: "Stats")
         case .clipboard: return String(localized: "Clipboard")
+        case .windowSwitcher: return "窗口切换"
         case .screenAssistant: return String(localized: "Screen Assistant")
         case .colorPicker: return String(localized: "Color Picker")
         case .downloads: return String(localized: "Downloads")
@@ -126,6 +128,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .battery: return "battery.100.bolt"
         case .stats: return "chart.xyaxis.line"
         case .clipboard: return "clipboard"
+        case .windowSwitcher: return "rectangle.on.rectangle"
         case .screenAssistant: return "brain.head.profile"
         case .colorPicker: return "eyedropper"
         case .downloads: return "square.and.arrow.down"
@@ -152,6 +155,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .battery: return Color(red: 0.202, green: 0.783, blue: 0.348, opacity: 1.000)
         case .stats: return .teal
         case .clipboard: return .mint
+        case .windowSwitcher: return .indigo
         case .screenAssistant: return .pink
         case .colorPicker: return .accentColor
         case .downloads: return .gray
@@ -221,6 +225,7 @@ enum LockScreenSettingsSection: String, CaseIterable, Identifiable {
 
 private enum SettingsSearchIndex {
     static let entries: [SettingsSearchEntry] = [
+        SettingsSearchEntry(tab: .windowSwitcher, title: "窗口切换", keywords: ["alttab", "alt tab", "window switcher", "窗口", "缩略图", "切换"], highlightID: nil),
         // General
         SettingsSearchEntry(tab: .general, title: "Enable Minimalistic UI", keywords: ["minimalistic", "ui mode", "general"], highlightID: SettingsTab.general.highlightID(for: "Enable Minimalistic UI")),
         SettingsSearchEntry(tab: .general, title: "Menubar icon", keywords: ["menu bar", "status bar", "icon"], highlightID: SettingsTab.general.highlightID(for: "Menubar icon")),
@@ -247,6 +252,7 @@ private enum SettingsSearchIndex {
         // Live Activities
         SettingsSearchEntry(tab: .liveActivities, title: "Enable Screen Recording Detection", keywords: ["screen recording", "indicator"], highlightID: SettingsTab.liveActivities.highlightID(for: "Enable Screen Recording Detection")),
         SettingsSearchEntry(tab: .liveActivities, title: "Show Recording Indicator", keywords: ["recording indicator", "red dot"], highlightID: SettingsTab.liveActivities.highlightID(for: "Show Recording Indicator")),
+        SettingsSearchEntry(tab: .liveActivities, title: "iPhone / Apple Watch 完成提醒", keywords: ["codex", "bark", "watch", "iphone", "手表", "推送", "完成提醒"], highlightID: SettingsTab.liveActivities.highlightID(for: "iPhone / Apple Watch 完成提醒")),
         SettingsSearchEntry(tab: .liveActivities, title: "Recording Controls", keywords: ["screen recording", "stop button", "indicator"], highlightID: SettingsTab.liveActivities.highlightID(for: "Recording Controls")),
         SettingsSearchEntry(tab: .liveActivities, title: "Recording Hover Style", keywords: ["screen recording", "hover", "inline", "stop"], highlightID: SettingsTab.liveActivities.highlightID(for: "Recording Hover Style")),
         SettingsSearchEntry(tab: .liveActivities, title: "Enable Focus Detection", keywords: ["focus", "do not disturb", "dnd"], highlightID: SettingsTab.liveActivities.highlightID(for: "Enable Focus Detection")),
@@ -812,6 +818,7 @@ struct SettingsView: View {
             .notes,
             // Utilities
             .clipboard,
+            .windowSwitcher,
             .screenAssistant,
             .colorPicker,
             .shelf,
@@ -1073,6 +1080,10 @@ struct SettingsView: View {
         case .clipboard:
             SettingsForm(tab: .clipboard) {
                 ClipboardSettings()
+            }
+        case .windowSwitcher:
+            SettingsForm(tab: .windowSwitcher) {
+                WindowSwitcherSettings()
             }
         case .screenAssistant:
             SettingsForm(tab: .screenAssistant) {
@@ -4611,6 +4622,8 @@ struct LiveActivitiesSettings: View {
     @Default(.enableDoNotDisturbDetection) var enableDoNotDisturbDetection
     @Default(.focusIndicatorNonPersistent) var focusIndicatorNonPersistent
     @Default(.capsLockIndicatorTintMode) var capsLockTintMode
+    @Default(.showCodexTaskIndicator) var showCodexTaskIndicator
+    @Default(.codexRemoteHosts) var codexRemoteHosts
 
     private func highlightID(_ title: String) -> String {
         SettingsTab.liveActivities.highlightID(for: title)
@@ -4657,6 +4670,39 @@ struct LiveActivitiesSettings: View {
                 }
                 .disabled(!enableScreenRecordingDetection || !showRecordingIndicator || recordingControlMode != .withStopButton)
                 .settingsHighlight(id: highlightID("Recording Hover Style"))
+
+                Defaults.Toggle(key: .showCodexTaskIndicator) {
+                    Text("Show Codex Task Indicator")
+                }
+                .settingsHighlight(id: highlightID("Show Codex Task Indicator"))
+
+                Defaults.Toggle(key: .codexTaskCompletionSound) {
+                    Text("Play Sound On Completion")
+                }
+                .disabled(!showCodexTaskIndicator)
+                .settingsHighlight(id: highlightID("Play Sound On Completion"))
+
+                CodexWatchNotificationSettings()
+                    .settingsHighlight(id: highlightID("iPhone / Apple Watch 完成提醒"))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Remote hosts (SSH)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("user@host, comma separated", text: $codexRemoteHosts)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    Text("Polls ~/.codex/sessions on each host over passwordless SSH. Leave empty for local only.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(!showCodexTaskIndicator)
+                .settingsHighlight(id: highlightID("Remote Hosts"))
+
+                Text("Shows a breathing dot on the collapsed notch while a Codex task runs, locally or remotely.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .disabled(!showCodexTaskIndicator)
 
                 if recordingManager.isMonitoring {
                     HStack {
@@ -7976,6 +8022,7 @@ struct StatsSettings: View {
     @Default(.enableStatsFeature) var enableStatsFeature
     @Default(.enableLLMUsageFeature) var enableLLMUsageFeature
     @Default(.enableNewAPIProvider) var enableNewAPIProvider
+    @Default(.showCollapsedStats) var showCollapsedStats
     @Default(.statsStopWhenNotchCloses) var statsStopWhenNotchCloses
     @Default(.statsUpdateInterval) var statsUpdateInterval
     @Default(.showCpuGraph) var showCpuGraph
@@ -7983,6 +8030,10 @@ struct StatsSettings: View {
     @Default(.showGpuGraph) var showGpuGraph
     @Default(.showNetworkGraph) var showNetworkGraph
     @Default(.showDiskGraph) var showDiskGraph
+    @Default(.showSensorsGraph) var showSensorsGraph
+    @Default(.showBatteryGraph) var showBatteryGraph
+    @Default(.showBluetoothGraph) var showBluetoothGraph
+    @Default(.showClockGraph) var showClockGraph
     @Default(.cpuTemperatureUnit) var cpuTemperatureUnit
     @State private var newAPIAccounts = Defaults[.newAPIAccounts]
     @State private var isNewAPIEditorPresented = false
@@ -7995,7 +8046,7 @@ struct StatsSettings: View {
     }
 
     var enabledGraphsCount: Int {
-        [showCpuGraph, showMemoryGraph, showGpuGraph, showNetworkGraph, showDiskGraph].filter { $0 }.count
+        [showCpuGraph, showMemoryGraph, showGpuGraph, showNetworkGraph, showDiskGraph, showSensorsGraph, showBatteryGraph, showBluetoothGraph, showClockGraph].filter { $0 }.count
     }
 
     private var formattedUpdateInterval: String {
@@ -8025,6 +8076,12 @@ struct StatsSettings: View {
                         statsManager.stopMonitoring()
                     }
                     // Note: Smart monitoring will handle starting when switching to stats tab
+                }
+
+                if enableStatsFeature {
+                    Defaults.Toggle(key: .showCollapsedStats) { Text("Show monitoring in collapsed notch on external displays") }
+                    Text("Show the summary only on external displays while collapsed. On the built-in display, open the notch and select Stats for details.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 Defaults.Toggle(key: .enableLLMUsageFeature) {
@@ -8141,6 +8198,7 @@ struct StatsSettings: View {
                     Defaults.Toggle(key: .statsStopWhenNotchCloses) {
                         Text("Stop monitoring after closing the notch")
                     }
+                    .disabled(showCollapsedStats)
                     .settingsHighlight(id: highlightID("Stop monitoring after closing the notch"))
                     .help("When enabled, stats monitoring stops a few seconds after the notch closes.")
 
@@ -8173,7 +8231,7 @@ struct StatsSettings: View {
                 } header: {
                     Text("Monitoring Behavior")
                 } footer: {
-                    Text("Sampling can continue while the notch is closed when the timeout is disabled.")
+                    Text("The collapsed summary keeps monitoring active. Turn it off to use the close timeout.")
                         .multilineTextAlignment(.trailing)
                         .foregroundStyle(.secondary)
                         .font(.caption)
@@ -8185,7 +8243,7 @@ struct StatsSettings: View {
                     }
                     .settingsHighlight(id: highlightID("CPU Usage"))
 
-                    if showCpuGraph {
+                    if showCpuGraph || showSensorsGraph || showBatteryGraph {
                         SettingsSegmentedPicker(
                             "Temperature unit",
                             selection: $cpuTemperatureUnit,
@@ -8209,19 +8267,39 @@ struct StatsSettings: View {
                         Text("Disk I/O")
                     }
                     .settingsHighlight(id: highlightID("Disk I/O"))
+                    Defaults.Toggle(key: .showSensorsGraph) {
+                        Text("Sensors & Fans")
+                    }
+                    Defaults.Toggle(key: .showBatteryGraph) {
+                        Text("Battery Health & Power")
+                    }
+                    Defaults.Toggle(key: .showBluetoothGraph) {
+                        Text("Bluetooth Batteries")
+                    }
+                    Defaults.Toggle(key: .showClockGraph) {
+                        Text("World Clocks")
+                    }
                 } header: {
                     Text("Graph Visibility")
                 } footer: {
                     if enabledGraphsCount >= 4 {
-                        Text("With \(enabledGraphsCount) graphs enabled, the Dynamic Island will expand horizontally to accommodate all graphs in a single row.")
+                        Text("Cards automatically arrange into multiple rows. Click a card for details. Sensors and Bluetooth are only sampled when their cards are enabled.")
                             .multilineTextAlignment(.trailing)
                             .foregroundStyle(.secondary)
                             .font(.caption)
                     } else {
-                        Text("Each graph can be individually enabled or disabled. Network activity shows download/upload speeds, and disk I/O shows read/write speeds.")
+                        Text("Choose which measurements to display. Sensors and Bluetooth are only sampled when their cards are enabled. Availability depends on your Mac and connected devices.")
                             .multilineTextAlignment(.trailing)
                             .foregroundStyle(.secondary)
                             .font(.caption)
+                    }
+                }
+
+                if showClockGraph {
+                    Section {
+                        StatsTimeZoneSettings()
+                    } header: {
+                        Text("World Clocks")
                     }
                 }
 

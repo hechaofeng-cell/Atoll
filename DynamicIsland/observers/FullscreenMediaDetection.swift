@@ -21,90 +21,144 @@
  */
 
 import ApplicationServices
+import Darwin
 import Defaults
 import MacroVisionKit
 import SwiftUI
 
-class FullscreenMediaDetector: ObservableObject {
+@MainActor
+final class FullscreenMediaDetector: ObservableObject {
     static let shared = FullscreenMediaDetector()
     private let detector: MacroVisionKit
     @ObservedObject private var musicManager = MusicManager.shared
-    @MainActor @Published private(set) var fullscreenStatus: [String: Bool] = [:]
-    private var notificationTask: Task<Void, Never>?
+    @Published private(set) var fullscreenStatus: [String: Bool] = [:]
+    /// External fullscreen keeps only the Codex light, independently of media preferences.
+    @Published private(set) var externalFullscreenScreens: Set<String> = []
+    private var notificationObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var delayedRefreshTask: Task<Void, Never>?
+    private var refreshTimer: Timer?
+    private let verificationQueue = DispatchQueue(label: "com.atoll.fullscreen-verification", qos: .utility)
+    private var isVerificationInFlight = false
+    private var rescanRequested = false
+    private var changeGeneration = 0
 
     private init() {
         self.detector = MacroVisionKit.shared
         detector.configuration.includeSystemApps = true
         setupNotificationObservers()
         updateFullScreenStatus()
+        // Chrome can finish its fullscreen animation after the Space notification.
+        // Also covers missed notifications and fullscreen transitions within a Space.
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateFullScreenStatus() }
+        }
+        refreshTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func setupNotificationObservers() {
-        notificationTask = Task { @Sendable [weak self] in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    let activeSpaceNotifications = NSWorkspace.shared.notificationCenter.notifications(
-                        named: NSWorkspace.activeSpaceDidChangeNotification
-                    )
-                    
-                    for await _ in activeSpaceNotifications {
-                        await self?.handleChange()
-                    }
-                }
-                
-                group.addTask {
-                    let screenParameterNotifications = NSWorkspace.shared.notificationCenter.notifications(
-                        named:  NSApplication.didChangeScreenParametersNotification
-                    )
-                    
-                    for await _ in screenParameterNotifications {
-                        await  self?.handleChange()
-                    }
-                }
+        let workspace = NSWorkspace.shared.notificationCenter
+        let changes: [(NotificationCenter, Notification.Name)] = [
+            (workspace, NSWorkspace.activeSpaceDidChangeNotification),
+            (workspace, NSWorkspace.didActivateApplicationNotification),
+            (.default, NSApplication.didChangeScreenParametersNotification)
+        ]
+        for (center, name) in changes {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.handleChange() }
             }
+            notificationObservers.append((center, token))
         }
     }
 
-    private func handleChange() async {
-        try? await Task.sleep(for: .milliseconds(500))
-        self.updateFullScreenStatus()
+    private func handleChange() {
+        // One transition can emit several notices. Keep one follow-up after its
+        // animation settles, while the one-second timer continues as before.
+        changeGeneration &+= 1
+        delayedRefreshTask?.cancel()
+        delayedRefreshTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+            guard let self else { return }
+            self.delayedRefreshTask = nil
+            self.updateFullScreenStatus()
+        }
     }
 
     private func updateFullScreenStatus() {
-        guard Defaults[.enableFullscreenMediaDetection] else {
-            let reset = Dictionary(uniqueKeysWithValues: NSScreen.screens.map { ($0.localizedName, false) })
-            if reset != fullscreenStatus {
-                fullscreenStatus = reset
-            }
+        // Coalesce requests arriving during a slow app's AX reply. Never build
+        // an unbounded queue, and keep one follow-up so transitions are not lost.
+        guard !isVerificationInFlight else {
+            rescanRequested = true
             return
         }
-        
-
+        isVerificationInFlight = true
+        let generation = changeGeneration
+        let spaceScreens = FullscreenDisplaySpaces.currentFullscreenScreens() ?? []
         let apps = detector.detectFullscreenApps(debug: false)
+        let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let candidates = apps.map { app in
+            FullscreenWindowVerifier.Candidate(
+                processID: app.processId, bundleIdentifier: app.bundleIdentifier,
+                screenName: app.screen.localizedName,
+                quartzFrame: CGRect(x: app.windowFrame.minX,
+                                    y: mainDisplayHeight - app.windowFrame.maxY,
+                                    width: app.windowFrame.width, height: app.windowFrame.height))
+        }
         let names = NSScreen.screens.map { $0.localizedName }
+        let externalDisplayNames = Set(NSScreen.screens.compactMap { screen -> String? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  CGDisplayIsBuiltin(CGDirectDisplayID(number.uint32Value)) == 0 else { return nil }
+            return screen.localizedName
+        })
+        let accessibilityTrusted = AXIsProcessTrusted()
+        verificationQueue.async { [weak self] in
+            let nativeApps = FullscreenWindowVerifier.nativeCandidates(
+                candidates, spaceScreens: spaceScreens, accessibilityTrusted: accessibilityTrusted)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isVerificationInFlight = false
+                // An older screen/Space snapshot must not overwrite a newer transition.
+                if generation == self.changeGeneration {
+                    self.applyFullscreenStatus(nativeApps: nativeApps, spaceScreens: spaceScreens,
+                                               names: names, externalDisplayNames: externalDisplayNames)
+                }
+                if self.rescanRequested {
+                    self.rescanRequested = false
+                    self.updateFullScreenStatus()
+                }
+            }
+        }
+    }
+
+    private func applyFullscreenStatus(nativeApps: [FullscreenWindowVerifier.Candidate],
+                                       spaceScreens: Set<String>, names: [String],
+                                       externalDisplayNames: Set<String>) {
+        // Some browser fullscreen transitions report AXFullScreen before the
+        // managed Space changes type. Either signal can confirm the active window.
+        let nativeScreens = spaceScreens.union(nativeApps.map(\.screenName))
+        let externalScreens = nativeScreens.intersection(externalDisplayNames)
+        if externalScreens != externalFullscreenScreens {
+            externalFullscreenScreens = externalScreens
+            NSLog("External fullscreen displays: \(externalScreens.sorted())")
+        }
         let hideOption = Defaults[.hideNotchOption]
 
         var newStatus: [String: Bool] = [:]
         for name in names {
-            newStatus[name] = apps.contains { app in
-                guard app.screen.localizedName == name,
-                      app.bundleIdentifier != "com.apple.finder" else { return false }
-
-                // The notch stays on display by default (the window's collectionBehavior
-                // rides along with fullscreen spaces). It only hides when the user's
-                // "Hide DynamicIsland" option asks for it.
-                switch hideOption {
-                case .always:
-                    // Hide for any app in genuine native fullscreen on this screen.
-                    return isInNativeFullscreen(app)
-                case .nowPlayingOnly:
-                    // Hide only when the currently playing media app is in fullscreen.
-                    return app.bundleIdentifier == musicManager.bundleIdentifier
-                        && isInNativeFullscreen(app)
-                case .never:
-                    // Always on display; never hide.
-                    return false
+            guard Defaults[.enableFullscreenMediaDetection] else {
+                newStatus[name] = false
+                continue
+            }
+            switch hideOption {
+            case .always:
+                newStatus[name] = nativeScreens.contains(name)
+            case .nowPlayingOnly:
+                newStatus[name] = nativeApps.contains {
+                    $0.screenName == name && $0.bundleIdentifier == musicManager.bundleIdentifier
                 }
+            case .never:
+                newStatus[name] = false
             }
         }
 
@@ -114,48 +168,51 @@ class FullscreenMediaDetector: ObservableObject {
         }
     }
 
-    /// Confirms an app the detector flagged as screen-filling is in *genuine* native
-    /// fullscreen, not merely maximized/zoomed. On a notched Mac a maximized window and a
-    /// fullscreen window report nearly identical frames, so frame size alone can't tell them
-    /// apart — the Accessibility `AXFullScreen` attribute can. Falls back to the detector's
-    /// frame-based result when Accessibility isn't trusted (so behavior doesn't silently break).
-    private func isInNativeFullscreen(_ app: MacroVisionKit.FullscreenWindowInfo) -> Bool {
-        guard AXIsProcessTrusted() else { return true }
-
-        let appElement = AXUIElementCreateApplication(app.processId)
-
-        // Prefer the focused window, then fall back to scanning all windows.
-        if let focused: AXUIElement = copyAttribute(kAXFocusedWindowAttribute as CFString, from: appElement),
-           isWindowFullscreen(focused) {
-            return true
-        }
-
-        if let windows: [AXUIElement] = copyAttribute(kAXWindowsAttribute as CFString, from: appElement) {
-            return windows.contains { isWindowFullscreen($0) }
-        }
-
-        return false
-    }
-
-    private func isWindowFullscreen(_ window: AXUIElement) -> Bool {
-        // "AXFullScreen" is the (undocumented but stable) attribute set true only in native
-        // fullscreen; maximized/zoomed windows report false or omit it.
-        let value: Bool? = copyAttribute("AXFullScreen" as CFString, from: window)
-        return value ?? false
-    }
-
-    private func copyAttribute<T>(_ attribute: CFString, from element: AXUIElement) -> T? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let typed = value as? T else { return nil }
-        return typed
-    }
-
-    private func cleanupNotificationObservers() {
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-    }
-
     deinit {
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        refreshTimer?.invalidate()
+        delayedRefreshTask?.cancel()
+        for (center, token) in notificationObservers { center.removeObserver(token) }
+    }
+}
+
+/// Reads the active Space for each physical display. Inactive fullscreen windows
+/// and maximized desktop windows must not hide an unrelated display.
+enum FullscreenDisplaySpaces {
+    private static let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private typealias Connection = @convention(c) () -> UInt32
+    private typealias CopySpaces = @convention(c) (UInt32) -> Unmanaged<CFArray>?
+
+    static func currentFullscreenScreens() -> Set<String>? {
+        guard let library,
+              let connectionSymbol = dlsym(library, "CGSMainConnectionID"),
+              let spacesSymbol = dlsym(library, "CGSCopyManagedDisplaySpaces") else { return nil }
+        let connection = unsafeBitCast(connectionSymbol, to: Connection.self)
+        let copySpaces = unsafeBitCast(spacesSymbol, to: CopySpaces.self)
+        guard let rows = copySpaces(connection())?.takeRetainedValue() as? [[String: Any]],
+              !rows.isEmpty,
+              rows.allSatisfy({ row in
+                  let current = row["Current Space"] as? [String: Any]
+                  return current?["type"] is NSNumber && row["Display Identifier"] is String
+              }) else { return nil }
+        var displayNames: [String: String] = [:]
+        var primaryName: String?
+        for screen in NSScreen.screens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            let display = CGDirectDisplayID(number.uint32Value)
+            if display == CGMainDisplayID() { primaryName = screen.localizedName }
+            if let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() {
+                displayNames[CFUUIDCreateString(nil, uuid) as String] = screen.localizedName
+            }
+        }
+        return fullscreenScreens(rows: rows, displayNames: displayNames, primaryName: primaryName)
+    }
+
+    static func fullscreenScreens(rows: [[String: Any]], displayNames: [String: String], primaryName: String?) -> Set<String> {
+        Set(rows.compactMap { row in
+            guard let current = row["Current Space"] as? [String: Any],
+                  (current["type"] as? NSNumber)?.intValue == 4,
+                  let identifier = row["Display Identifier"] as? String else { return nil }
+            return displayNames[identifier] ?? (identifier == "Main" ? primaryName : nil)
+        })
     }
 }

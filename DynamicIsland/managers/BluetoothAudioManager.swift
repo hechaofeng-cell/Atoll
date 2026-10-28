@@ -104,6 +104,7 @@ class BluetoothAudioManager: ObservableObject {
     private let hudBatteryWaitTimeout: TimeInterval = 1.8
     private var listeningModeClearTask: Task<Void, Never>?
     private var listeningModePresentationTask: Task<Void, Never>?
+    private var pendingListeningModeEvent: AirPodsListeningModeEvent?
     private var lastListeningModeByAddress: [String: AirPodsListeningMode] = [:]
     private var listeningModeRefreshTask: Task<Void, Never>?
     private let listeningModeLogObserver = AirPodsListeningModeLogObserver()
@@ -369,18 +370,8 @@ class BluetoothAudioManager: ObservableObject {
     @objc private func handlePotentialAirPodsListeningModeNotification(_ notification: Notification) {
         guard Defaults[.showAirPodsListeningModeChanges] else { return }
         let name = notification.name.rawValue.lowercased()
-        let payload = notification.userInfo?
-            .map { "\($0.key)=\($0.value)" }
-            .joined(separator: " ")
-            .lowercased() ?? ""
-
-        let hasExplicitModePayload = payload.contains("listening") ||
-            payload.contains("lsnm") ||
-            payload.contains("noisecontrol") ||
-            payload.contains("anc") ||
-            payload.contains("transparency") ||
-            payload.contains("adaptive") ||
-            payload.contains("conversation")
+        guard !listeningModeNotificationNames.contains(notification.name) else { return }
+        let hasExplicitModePayload = AirPodsListeningMode.from(userInfo: notification.userInfo) != nil
 
         let isSpecificSettingsNotification = name.contains("airpodspro.settingschanged") ||
             name.contains("audioaccessory.prefschanged") ||
@@ -406,7 +397,7 @@ class BluetoothAudioManager: ObservableObject {
                 return normalizeBluetoothIdentifier(candidate.address) == normalizedAddress
             }
             return true
-        } ?? primaryConnectedAirPodsDevice()
+        }
 
         guard let device else { return }
         presentListeningModeIfChanged(AirPodsListeningModeEvent(device: device, mode: mode))
@@ -1968,8 +1959,7 @@ class BluetoothAudioManager: ObservableObject {
 
             await MainActor.run {
                 guard let device = self.primaryConnectedAirPodsDevice(),
-                      let mode = self.readListeningModeViaDynamicSelectors(for: device) ??
-                        Self.readListeningModeFromIORegistry() else {
+                      let mode = self.readListeningModeViaDynamicSelectors(for: device) else {
                     return
                 }
 
@@ -1981,16 +1971,26 @@ class BluetoothAudioManager: ObservableObject {
     }
 
     private func presentListeningModeIfChanged(_ event: AirPodsListeningModeEvent) {
-        guard Defaults[.showAirPodsListeningModeChanges] else { return }
-        guard event.device.deviceType.isAirPods else { return }
-
+        guard Defaults[.showAirPodsListeningModeChanges], event.device.deviceType.isAirPods else { return }
         let address = event.device.address
-        guard lastListeningModeByAddress[address] != event.mode else { return }
-
+        // The first reading establishes the current state; it is not a change.
+        guard let previous = lastListeningModeByAddress[address] else {
+            lastListeningModeByAddress[address] = event.mode
+            return
+        }
+        if previous == event.mode {
+            listeningModePresentationTask?.cancel()
+            pendingListeningModeEvent = nil
+            return
+        }
+        if pendingListeningModeEvent?.device.address == address,
+           pendingListeningModeEvent?.mode == event.mode { return }
         listeningModePresentationTask?.cancel()
+        pendingListeningModeEvent = event
         listeningModePresentationTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
+            self?.pendingListeningModeEvent = nil
             self?.presentStableListeningMode(event)
         }
     }
@@ -2073,9 +2073,7 @@ class BluetoothAudioManager: ObservableObject {
             "activeNoiseControlMode",
             "activeNoiseCancellationMode",
             "ancMode",
-            "bluetoothListeningMode",
-            "adaptiveAudioMode",
-            "conversationAwarenessMode"
+            "bluetoothListeningMode"
         ]
 
         for selectorName in selectors {
@@ -2103,43 +2101,6 @@ class BluetoothAudioManager: ObservableObject {
         }
     }
 
-    private static func readListeningModeFromIORegistry() -> AirPodsListeningMode? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
-        process.arguments = ["-r", "-l", "-w", "0"]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else { return nil }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let output = String(data: data, encoding: .utf8) else { return nil }
-
-        let interestingLines = output
-            .components(separatedBy: .newlines)
-            .filter {
-                let lowercased = $0.lowercased()
-                return lowercased.contains("airpods") ||
-                    lowercased.contains("listening") ||
-                    lowercased.contains("noise") ||
-                    lowercased.contains("transparency") ||
-                    lowercased.contains("adaptive") ||
-                    lowercased.contains("conversation")
-            }
-
-        return AirPodsListeningMode.from(interestingLines.joined(separator: "\n"))
-    }
-    
     // MARK: - Cleanup
     
     private func cleanup() {
@@ -2619,13 +2580,7 @@ enum AirPodsListeningMode: Equatable {
             "NoiseControlMode",
             "activeNoiseControlMode",
             "ANCMode",
-            "ancMode",
-            "adaptiveAudioMode",
-            "AdaptiveAudioMode",
-            "conversationAwareness",
-            "ConversationAwareness",
-            "conversationDetect",
-            "ConversationDetect"
+            "ancMode"
         ]
 
         for key in modeKeys {
@@ -2634,7 +2589,7 @@ enum AirPodsListeningMode: Equatable {
             }
         }
 
-        return from(userInfo.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+        return nil
     }
 
     static func from(_ value: Any) -> AirPodsListeningMode? {
@@ -2671,55 +2626,30 @@ enum AirPodsListeningMode: Equatable {
     }
 
     private static func from(_ rawValue: String) -> AirPodsListeningMode? {
-        let value = rawValue.lowercased()
-
-        if value.contains("lsnm anc") || value.contains("listeningmode anc") || value == "anc" {
-            return .noiseCancellation
-        }
-
-        if value.contains("lsnm transparency") || value == "transparency" {
-            return .transparency
-        }
-
-        if value.contains("lsnm autoanc") || value.contains("autoanc") {
-            return .adaptive
-        }
-
-        if value.contains("lsnm normal") || value == "normal" {
-            return .off
-        }
-
-        if value.contains("conversation") || value.contains("conversational") {
-            return .conversationAwareness
-        }
-
-        if value.contains("adaptive") {
-            return .adaptive
-        }
-
-        if value.contains("transparency") || value.contains("transparent") || value.contains("ambient") {
-            return .transparency
-        }
-
-        if value.contains("noise cancellation") ||
-           value.contains("noisecancellation") ||
-           value.contains("noise cancelling") ||
-           value.contains("noisecancelling") ||
-           value.contains("anc") {
-            return .noiseCancellation
-        }
-
-        if value.contains("listeningmode = 0") ||
-           value.contains("listeningmode=0") ||
-           value.contains("noisecontrolmode = 0") ||
-           value.contains("noisecontrolmode=0") ||
-           value.contains(" off") ||
-           value.hasSuffix("off") {
-            return .off
-        }
-
-        return nil
+        let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exactModes: [String: AirPodsListeningMode] = [
+            "anc": .noiseCancellation, "noise cancellation": .noiseCancellation,
+            "noisecancellation": .noiseCancellation, "noise cancelling": .noiseCancellation,
+            "noisecancelling": .noiseCancellation, "transparency": .transparency,
+            "transparent": .transparency, "ambient": .transparency,
+            "autoanc": .adaptive, "adaptive": .adaptive, "adaptive audio": .adaptive,
+            "conversation awareness": .conversationAwareness,
+            "normal": .off, "off": .off
+        ]
+        if ["supported", "available", "capabilities", "capability"].contains(where: value.contains) { return nil }
+        if let exact = exactModes[value] { return exact }
+        if let number = Int(value) { return fromPrivateValue(number) }
+        // Only explicit assignments count. Words in capabilities, device names,
+        // registry dumps and unrelated notifications must not become HUD events.
+        let pattern = #"\b(?:lsnm|listeningmode|noisecontrolmode|activenoisecontrolmode|activenoisecancellationmode|ancmode)\s*(?:[:=]\s*|\s+)["']?(autoanc|anc|noise cancellation|noise cancelling|noisecancellation|noisecancelling|transparency|adaptive audio|adaptive|normal|off|[0-4])\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
+              let range = Range(match.range(at: 1), in: value) else { return nil }
+        let token = String(value[range])
+        if let number = Int(token) { return fromPrivateValue(number) }
+        return exactModes[token]
     }
+
 }
 
 extension BluetoothAudioDevice {

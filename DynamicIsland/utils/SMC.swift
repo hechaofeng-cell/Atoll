@@ -25,10 +25,10 @@ internal enum SMCDataType: String {
     case UI32 = "ui32"
     case SP1E = "sp1e"
     case SP3C = "sp3c"
-    case SP4B = "sp5b"
+    case SP4B = "sp4b"
     case SP5A = "sp5a"
     case SPA5 = "spa5"
-    case SP69 = "sp669"
+    case SP69 = "sp69"
     case SP78 = "sp78"
     case SP87 = "sp87"
     case SP96 = "sp96"
@@ -159,6 +159,35 @@ extension Float {
     }
 }
 
+enum SMCNumericDecoder {
+    static func decode(type: String, bytes: [UInt8]) -> Double? {
+        switch type {
+        case "ui8 ": return bytes.first.map(Double.init)
+        case "ui16":
+            guard bytes.count >= 2 else { return nil }
+            return Double(UInt16(bytes: (bytes[0], bytes[1])))
+        case "ui32":
+            guard bytes.count >= 4 else { return nil }
+            return Double(UInt32(bytes: (bytes[0], bytes[1], bytes[2], bytes[3])))
+        case "flt ":
+            guard bytes.count >= 4 else { return nil }
+            let bits = UInt32(bytes[0]) | UInt32(bytes[1]) << 8 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
+            let value = Double(Float(bitPattern: bits))
+            return value.isFinite ? value : nil
+        default:
+            let code = Array(type)
+            guard code.count == 4, bytes.count >= 2,
+                  type.hasPrefix("sp") || type.hasPrefix("fp"),
+                  let integerBits = Int(String(code[2]), radix: 16),
+                  let fractionalBits = Int(String(code[3]), radix: 16),
+                  integerBits + fractionalBits == (type.hasPrefix("sp") ? 15 : 16) else { return nil }
+            let raw = UInt16(bytes: (bytes[0], bytes[1]))
+            let value = type.hasPrefix("sp") ? Double(Int16(bitPattern: raw)) : Double(raw)
+            return value / pow(2, Double(fractionalBits))
+        }
+    }
+}
+
 public class SMC {
     public static let shared = SMC()
     private var conn: io_connect_t = 0
@@ -201,72 +230,27 @@ public class SMC {
         return IOServiceClose(conn)
     }
     
-    public func getValue(_ key: String) -> Double? {
+    public func getValue(_ key: String, allowZero: Bool = false, logErrors: Bool = true, sensorOnly: Bool = false) -> Double? {
         var result: kern_return_t = 0
         var val: SMCVal_t = SMCVal_t(key)
         
         result = read(&val)
         if result != kIOReturnSuccess {
-            print("Error read(\(key)): " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error"))
+            if logErrors { print("Error read(\(key)): " + (String(cString: mach_error_string(result), encoding: String.Encoding.ascii) ?? "unknown error")) }
             return nil
         }
         
         if val.dataSize > 0 {
-            if val.bytes.first(where: { $0 != 0 }) == nil && val.key != "FS! " && val.key != "F0Md" && val.key != "F1Md" {
+            // Sensor keys sometimes also identify status flags. Only fixed-point
+            // and float values have physical units; exclude integer flags.
+            if sensorOnly && !(val.dataType == SMCDataType.FLT.rawValue || val.dataType.hasPrefix("sp") || val.dataType.hasPrefix("fp")) {
                 return nil
             }
-            
-            switch val.dataType {
-            case SMCDataType.UI8.rawValue:
-                return Double(val.bytes[0])
-            case SMCDataType.UI16.rawValue:
-                return Double(UInt16(bytes: (val.bytes[0], val.bytes[1])))
-            case SMCDataType.UI32.rawValue:
-                return Double(UInt32(bytes: (val.bytes[0], val.bytes[1], val.bytes[2], val.bytes[3])))
-            case SMCDataType.SP1E.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 16384)
-            case SMCDataType.SP3C.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 4096)
-            case SMCDataType.SP4B.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 2048)
-            case SMCDataType.SP5A.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 1024)
-            case SMCDataType.SP69.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 512)
-            case SMCDataType.SP78.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 256)
-            case SMCDataType.SP87.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 128)
-            case SMCDataType.SP96.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 64)
-            case SMCDataType.SPA5.rawValue:
-                let result: Double = Double(UInt16(val.bytes[0]) * 256 + UInt16(val.bytes[1]))
-                return Double(result / 32)
-            case SMCDataType.SPB4.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return Double(intValue / 16)
-            case SMCDataType.SPF0.rawValue:
-                let intValue: Double = Double(Int(val.bytes[0]) * 256 + Int(val.bytes[1]))
-                return intValue
-            case SMCDataType.FLT.rawValue:
-                let value: Float? = Float(val.bytes)
-                if value != nil {
-                    return Double(value!)
-                }
-                return nil
-            case SMCDataType.FPE2.rawValue:
-                return Double(Int(fromFPE2: (val.bytes[0], val.bytes[1])))
-            default:
+            if !allowZero && val.bytes.first(where: { $0 != 0 }) == nil && val.key != "FS! " && val.key != "F0Md" && val.key != "F1Md" {
                 return nil
             }
+
+            return SMCNumericDecoder.decode(type: val.dataType, bytes: Array(val.bytes.prefix(Int(val.dataSize))))
         }
         
         return nil
@@ -325,7 +309,8 @@ public class SMC {
         var input: SMCKeyData_t = SMCKeyData_t()
         var output: SMCKeyData_t = SMCKeyData_t()
         
-        for i in 0...Int(keysNum!) {
+        guard let count = keysNum, count.isFinite, count > 0, count <= 65_536 else { return [] }
+        for i in 0..<Int(count) {
             input = SMCKeyData_t()
             output = SMCKeyData_t()
             
@@ -503,6 +488,9 @@ public class SMC {
             return result
         }
         
+        guard value.pointee.dataSize > 0, value.pointee.dataSize <= value.pointee.bytes.count else {
+            return kIOReturnBadArgument
+        }
         memcpy(&value.pointee.bytes, &output.bytes, Int(value.pointee.dataSize))
         
         return kIOReturnSuccess
