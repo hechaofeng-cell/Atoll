@@ -4,6 +4,107 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    func testDiskCapacityDoesNotQueryEstimatesWhenAvailableSpaceExists() {
+        for available in [512, 0, -1] {
+            let capacity = StatsManager.diskFreeCapacity(available: available) { _ in
+                XCTFail("A preferred value, including zero, must avoid both fallback queries.")
+                return 999
+            }
+            XCTAssertEqual(capacity, Int64(max(available, 0)))
+        }
+    }
+
+    func testDiskCapacityRetainsFallbackPriorityAndClamping() {
+        let importantKey = URLResourceKey.volumeAvailableCapacityForImportantUsageKey
+        let opportunisticKey = URLResourceKey.volumeAvailableCapacityForOpportunisticUsageKey
+        for important in [400, 0, -1] as [Int64] {
+            var queries: [URLResourceKey] = []
+            let capacity = StatsManager.diskFreeCapacity(available: nil) { key in
+                queries.append(key)
+                return important
+            }
+            XCTAssertEqual(capacity, max(important, 0))
+            XCTAssertEqual(queries, [importantKey])
+        }
+        for opportunistic in [200, -1, nil] as [Int64?] {
+            var queries: [URLResourceKey] = []
+            let capacity = StatsManager.diskFreeCapacity(available: nil) { key in
+                queries.append(key)
+                return key == importantKey ? nil : opportunistic
+            }
+            XCTAssertEqual(capacity, max(opportunistic ?? 0, 0))
+            XCTAssertEqual(queries, [importantKey, opportunisticKey])
+        }
+    }
+
+    func testDiskCapacityDoesNotHideQueryErrors() {
+        enum ReadError: Error { case unavailable }
+        XCTAssertThrowsError(try StatsManager.diskFreeCapacity(available: nil) { _ in
+            throw ReadError.unavailable
+        })
+    }
+
+    @MainActor
+    func testDiskRefreshRunsOffMainWithoutBacklogOrOldSessionResults() async throws {
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var arguments = previous
+        arguments["enableStatsFeature"] = true
+        arguments["showCollapsedStats"] = false
+        arguments["statsUpdateInterval"] = 60.0
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        let manager = StatsManager.shared
+        manager.stopMonitoring()
+        let releaseRead = DispatchSemaphore(value: 0)
+        defer {
+            releaseRead.signal()
+            manager.stopMonitoring()
+            defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain)
+        }
+        let old = DiskDeviceMetrics(id: "old-session", name: "Old", path: URL(fileURLWithPath: "/old"),
+                                    totalBytes: 1000, freeBytes: 500, isRoot: false, isRemovable: true)
+        let fresh = DiskDeviceMetrics(id: "new-session", name: "New", path: URL(fileURLWithPath: "/new"),
+                                      totalBytes: 1000, freeBytes: 400, isRoot: false, isRemovable: true)
+        let started = expectation(description: "Slow background disk query started")
+        let published = expectation(description: "The new session can publish after the old query finishes")
+        var publishedIDs: [String] = []
+        var sawFresh = false
+        let observation = manager.$diskDevices.sink { devices in
+            XCTAssertTrue(Thread.isMainThread)
+            publishedIDs.append(contentsOf: devices.map(\.id))
+            if devices == [fresh], !sawFresh {
+                sawFresh = true
+                published.fulfill()
+            }
+        }
+        defer { observation.cancel() }
+        manager.startMonitoring()
+        manager.refreshDiskDevices {
+            XCTAssertFalse(Thread.isMainThread, "Disk enumeration must not block the UI.")
+            started.fulfill()
+            XCTAssertEqual(releaseRead.wait(timeout: .now() + 5), .success)
+            return [old]
+        }
+        manager.refreshDiskDevices {
+            XCTFail("An unfinished scan must not accumulate another disk query.")
+            return []
+        }
+        await fulfillment(of: [started], timeout: 2)
+        manager.stopMonitoring()
+        XCTAssertTrue(manager.diskDevices.isEmpty)
+        manager.startMonitoring()
+        releaseRead.signal()
+        // Retry scheduling while the old request drains; the production timer stays at 60 seconds.
+        for _ in 0..<100 {
+            if sawFresh { break }
+            manager.refreshDiskDevices { [fresh] }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await fulfillment(of: [published], timeout: 2)
+        XCTAssertEqual(manager.diskDevices, [fresh])
+        XCTAssertFalse(publishedIDs.contains(old.id), "Restarting must invalidate the previous session's result.")
+    }
+
     func testCPUTemperatureStopsAfterFirstValidPrimarySensor() {
         var queries: [String] = []
         let values: [String: Double] = ["missing": .nan, "zero": 0, "hot": 110, "first": 52, "later": 61]
@@ -228,6 +329,7 @@ final class SystemStatsModuleTests: XCTestCase {
         XCTAssertNil(manager.diskProcesses)
         XCTAssertNil(manager.cpuTemperature.celsius)
         XCTAssertNil(manager.cpuFrequency)
+        XCTAssertTrue(manager.diskDevices.isEmpty)
     }
 
     @MainActor
@@ -277,11 +379,12 @@ final class SystemStatsModuleTests: XCTestCase {
         manager.setCompactDetailsVisible(true)
         defer { manager.stopMonitoring() }
         for _ in 0..<16 {
-            if manager.networkProcesses?.isEmpty == false && manager.diskProcesses?.isEmpty == false { break }
+            if manager.networkProcesses?.isEmpty == false && manager.diskProcesses?.isEmpty == false && !manager.diskDevices.isEmpty { break }
             try await Task.sleep(for: .milliseconds(500))
         }
         XCTAssertFalse(manager.getProcessesRankedByMemory().isEmpty)
         XCTAssertFalse(manager.diskProcesses?.isEmpty ?? true)
+        XCTAssertFalse(manager.diskDevices.isEmpty, "The background scan must still populate real disk details.")
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("build/stats-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

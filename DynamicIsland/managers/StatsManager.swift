@@ -399,6 +399,9 @@ class StatsManager: ObservableObject {
     private let hardwareCollector = HardwareStatsCollector()
     private let hardwareQueue = DispatchQueue(label: "com.atoll.stats.hardware", qos: .utility)
     private var hardwareRefreshInFlight = false
+    private let diskDevicesQueue = DispatchQueue(label: "com.atoll.stats.diskdevices", qos: .utility)
+    // Keep this set until the worker finishes, even across stop/start, to prevent a backlog.
+    private var diskDevicesRefreshInFlight = false
     private var monitoringGeneration = UUID()
     
     // Historical data for graphs (last 30 data points)
@@ -802,7 +805,7 @@ class StatsManager: ObservableObject {
         previousDiskStats = currentDiskStats
         previousTimestamp = currentTime
         networkInterfaces = collectNetworkInterfaces(deltaTime: timeInterval)
-        diskDevices = collectDiskDevices()
+        refreshDiskDevices()
         refreshHardwareStats()
         if shouldMonitorForStats || compactDetailsVisible || lastNotchState == "open" || !Defaults[.showCollapsedStats] {
             refreshProcessStatsIfNeeded()
@@ -1175,18 +1178,36 @@ class StatsManager: ObservableObject {
         }
     }
 
-    private func collectDiskDevices() -> [DiskDeviceMetrics] {
+    @MainActor
+    func refreshDiskDevices(collect: @escaping @Sendable () -> [DiskDeviceMetrics]? = { StatsManager.collectDiskDevices() }) {
+        guard isMonitoring, !diskDevicesRefreshInFlight else { return }
+        diskDevicesRefreshInFlight = true
+        let generation = monitoringGeneration
+        let publish: @MainActor @Sendable ([DiskDeviceMetrics]?) -> Void = { [weak self] devices in
+            guard let self else { return }
+            self.diskDevicesRefreshInFlight = false
+            // Failed discovery preserves the current list; stopped sessions cannot repopulate it.
+            guard self.isMonitoring, self.monitoringGeneration == generation, let devices else { return }
+            self.diskDevices = devices
+        }
+        diskDevicesQueue.async {
+            let devices = collect()
+            DispatchQueue.main.async {
+                publish(devices)
+            }
+        }
+    }
+
+    private static func collectDiskDevices() -> [DiskDeviceMetrics]? {
         let keys: [URLResourceKey] = [
             .volumeNameKey,
             .volumeTotalCapacityKey,
             .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityForOpportunisticUsageKey,
             .volumeIsRootFileSystemKey,
             .volumeIsRemovableKey
         ]
         guard let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) else {
-            return diskDevices
+            return nil
         }
         var devices: [DiskDeviceMetrics] = []
         for url in urls {
@@ -1194,22 +1215,22 @@ class StatsManager: ObservableObject {
             guard let totalCapacity = values.volumeTotalCapacity.flatMap({ Int64($0) }), totalCapacity > 0 else { continue }
             let name = values.volumeName ?? url.lastPathComponent
             let freeCapacityValue: Int64
-            if let free = values.volumeAvailableCapacity {
-                freeCapacityValue = Int64(free)
-            } else if let important = values.volumeAvailableCapacityForImportantUsage {
-                freeCapacityValue = important
-            } else if let opportunistic = values.volumeAvailableCapacityForOpportunisticUsage {
-                freeCapacityValue = opportunistic
-            } else {
-                freeCapacityValue = 0
+            do {
+                freeCapacityValue = try diskFreeCapacity(available: values.volumeAvailableCapacity) { key in
+                    let fallback = try url.resourceValues(forKeys: [key])
+                    return key == .volumeAvailableCapacityForImportantUsageKey
+                        ? fallback.volumeAvailableCapacityForImportantUsage
+                        : fallback.volumeAvailableCapacityForOpportunisticUsage
+                }
+            } catch {
+                continue
             }
-            let clampedFree = max(freeCapacityValue, 0)
             let device = DiskDeviceMetrics(
                 id: url.path,
                 name: name,
                 path: url,
                 totalBytes: UInt64(totalCapacity),
-                freeBytes: UInt64(clampedFree),
+                freeBytes: UInt64(freeCapacityValue),
                 isRoot: values.volumeIsRootFileSystem ?? false,
                 isRemovable: values.volumeIsRemovable ?? false
             )
@@ -1224,6 +1245,15 @@ class StatsManager: ObservableObject {
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    static func diskFreeCapacity(available: Int?, readFallback: (URLResourceKey) throws -> Int64?) rethrows -> Int64 {
+        if let available { return max(Int64(available), 0) }
+        // Request costly capacity estimates only when the preferred value is unavailable.
+        if let important = try readFallback(.volumeAvailableCapacityForImportantUsageKey) {
+            return max(important, 0)
+        }
+        return max(try readFallback(.volumeAvailableCapacityForOpportunisticUsageKey) ?? 0, 0)
     }
 
     private func stringFromSockaddr(_ addressPointer: UnsafePointer<sockaddr>?) -> String? {
