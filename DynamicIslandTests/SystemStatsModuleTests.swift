@@ -4,6 +4,26 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    func testBluetoothAudioClassAvoidsRedundantServiceQueries() {
+        XCTAssertTrue(BluetoothAudioManager.isAudioDevice(deviceClass: 0x0400) { _ in
+            XCTFail("The Audio/Video device class already establishes that this is audio.")
+            return false
+        })
+    }
+
+    func testBluetoothOtherClassesRetainAllAudioServiceFallbacks() {
+        let services: [UInt16] = [0x110B, 0x1108, 0x111E]
+        for (index, supported) in services.enumerated() {
+            var queries: [UInt16] = []
+            XCTAssertTrue(BluetoothAudioManager.isAudioDevice(deviceClass: 0) { uuid in
+                queries.append(uuid)
+                return uuid == supported
+            })
+            XCTAssertEqual(queries, Array(services.prefix(index + 1)))
+        }
+        XCTAssertFalse(BluetoothAudioManager.isAudioDevice(deviceClass: 0) { _ in false })
+    }
+
     @MainActor
     func testBackgroundSystemReadingsPreserveTransferRatesAndRestartBaselines() {
         let manager = StatsManager.shared

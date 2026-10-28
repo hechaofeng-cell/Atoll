@@ -40,6 +40,11 @@ class BluetoothAudioManager: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private let coordinator = DynamicIslandViewCoordinator.shared
     private var pollingTimer: Timer?
+    private let connectionScanQueue = DispatchQueue(label: "com.atoll.bluetooth.connections", qos: .utility)
+    private var connectionScanInFlight = false
+    private var connectionScanPending = false
+    private var initialConnectionScanPending = false
+    private var connectionScanGeneration = UUID()
     private let bluetoothPreferencesSuite = "/Library/Preferences/com.apple.Bluetooth"
     private let batteryReader = BluetoothLEBatteryReader()
     private var isLiveBatteryRefreshInFlight = false
@@ -151,7 +156,7 @@ class BluetoothAudioManager: ObservableObject {
         // Hopping to the next main-queue turn lets `shared` finish publishing
         // before any of that work runs, so the re-entry cannot happen.
         DispatchQueue.main.async { [weak self] in
-            self?.checkInitialDevices()
+            self?.checkForDeviceChanges(initial: true)
         }
     }
     
@@ -254,51 +259,76 @@ class BluetoothAudioManager: ObservableObject {
     private func startPollingForChanges() {
         print("🎧 [BluetoothAudioManager] Starting polling timer (3s interval)...")
         
+        guard pollingTimer == nil else { return }
         pollingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.checkForDeviceChanges()
+            DispatchQueue.main.async { self?.checkForDeviceChanges() }
         }
     }
     
-    /// Checks for device connection/disconnection changes
-    private func checkForDeviceChanges() {
-        // Check if Bluetooth is powered on
-        guard IOBluetoothHostController.default()?.powerState == kBluetoothHCIPowerStateON else {
-            // Bluetooth is off - clear connected devices if any
+    /// Poll only values on the worker. Device models and notifications remain on the main thread.
+    @MainActor
+    private func checkForDeviceChanges(initial: Bool = false) {
+        initialConnectionScanPending = initialConnectionScanPending || initial
+        guard !connectionScanInFlight else { connectionScanPending = true; return }
+        guard pollingTimer != nil else { return }
+        connectionScanInFlight = true
+        connectionScanPending = false
+        let isInitial = initialConnectionScanPending
+        initialConnectionScanPending = false
+        let generation = connectionScanGeneration
+        let previousAddresses = Set(connectedDevices.map { $0.address })
+        connectionScanQueue.async { [weak self] in
+            guard let self else { return }
+            let poweredOn = IOBluetoothHostController.default()?.powerState == kBluetoothHCIPowerStateON
+            let addresses: Set<String>?
+            if poweredOn, let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] {
+                addresses = Set(paired.filter { $0.isConnected() && Self.isAudioDevice($0) }.compactMap { $0.addressString })
+            } else {
+                addresses = poweredOn ? nil : []
+            }
+            // Warm identity information before model creation, so a cache miss never
+            // launches system_profiler on the main thread during a connection scan.
+            if let addresses, !addresses.subtracting(previousAddresses).isEmpty {
+                _ = self.systemProfilerBluetoothDictionary()
+            }
+            DispatchQueue.main.async {
+                self.connectionScanInFlight = false
+                guard self.pollingTimer != nil else { return }
+                if generation == self.connectionScanGeneration {
+                    if isInitial {
+                        self.checkInitialDevices()
+                    } else {
+                        self.applyConnectionScan(poweredOn: poweredOn, addresses: addresses)
+                    }
+                } else {
+                    self.invalidateProfilerSnapshot()
+                    self.initialConnectionScanPending = self.initialConnectionScanPending || isInitial
+                }
+                if self.connectionScanPending {
+                    self.checkForDeviceChanges()
+                }
+            }
+        }
+    }
+
+    private func applyConnectionScan(poweredOn: Bool, addresses: Set<String>?) {
+        guard poweredOn else {
             if !connectedDevices.isEmpty {
-                print("🎧 [BluetoothAudioManager] ⚠️ Bluetooth powered off - clearing connected devices")
                 connectedDevices.removeAll()
                 isBluetoothAudioConnected = false
             }
             return
         }
-        
-        guard let pairedDevices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else {
-            return
-        }
-        
-        let currentlyConnectedAddresses = Set(
-            pairedDevices
-                .filter { $0.isConnected() && isAudioDevice($0) }
-                .compactMap { $0.addressString }
-        )
-        
+        guard let addresses else { return }
         let previousAddresses = Set(connectedDevices.map { $0.address })
-        
-        // Check for new connections
-        let newAddresses = currentlyConnectedAddresses.subtracting(previousAddresses)
-        if !newAddresses.isEmpty {
-            print("🎧 [BluetoothAudioManager] 🔍 Polling detected new connection(s)")
+        if !addresses.subtracting(previousAddresses).isEmpty {
             checkForNewlyConnectedDevices()
         }
-        
-        // Check for disconnections
-        let removedAddresses = previousAddresses.subtracting(currentlyConnectedAddresses)
-        if !removedAddresses.isEmpty {
-            print("🎧 [BluetoothAudioManager] 🔍 Polling detected disconnection(s)")
+        if !previousAddresses.subtracting(addresses).isEmpty {
             updateConnectedDevices()
         }
     }
-    
+
     /// Checks for already connected Bluetooth audio devices on init
     private func checkInitialDevices() {
         print("🎧 [BluetoothAudioManager] Checking for initially connected devices...")
@@ -315,7 +345,7 @@ class BluetoothAudioManager: ObservableObject {
         }
         
         let connectedAudioDevices = pairedDevices.filter { device in
-            device.isConnected() && isAudioDevice(device)
+            device.isConnected() && Self.isAudioDevice(device)
         }
         
         print("🎧 [BluetoothAudioManager] Found \(connectedAudioDevices.count) connected audio devices")
@@ -344,18 +374,24 @@ class BluetoothAudioManager: ObservableObject {
         // The cached `system_profiler` reading describes the world as it was
         // before this device arrived, and the very next thing that happens is
         // someone asking about that device.
-        invalidateProfilerSnapshot()
-        // Re-check all devices since distributed notification doesn't contain device object
-        checkForNewlyConnectedDevices()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.connectionScanGeneration = UUID()
+            self.invalidateProfilerSnapshot()
+            self.checkForDeviceChanges()
+        }
     }
     
     /// Handles Bluetooth device disconnection notification from DistributedNotificationCenter
     @objc private func handleDeviceDisconnectedNotification(_ notification: Notification) {
         print("🎧 [BluetoothAudioManager] 📡 Device disconnection notification received")
 
-        invalidateProfilerSnapshot()
-        // Re-check all devices to update connection state
-        updateConnectedDevices()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.connectionScanGeneration = UUID()
+            self.invalidateProfilerSnapshot()
+            self.checkForDeviceChanges()
+        }
     }
 
     @objc private func handleAirPodsListeningModeNotification(_ notification: Notification) {
@@ -416,7 +452,7 @@ class BluetoothAudioManager: ObservableObject {
         }
         
         let currentlyConnectedDevices = pairedDevices.filter { device in
-            device.isConnected() && isAudioDevice(device)
+            device.isConnected() && Self.isAudioDevice(device)
         }
         
         // Find devices that are newly connected
@@ -455,7 +491,7 @@ class BluetoothAudioManager: ObservableObject {
         }
         
         let currentlyConnectedAddresses = pairedDevices
-            .filter { $0.isConnected() && isAudioDevice($0) }
+            .filter { $0.isConnected() && Self.isAudioDevice($0) }
             .compactMap { $0.addressString }
         
         // Remove disconnected devices
@@ -484,7 +520,7 @@ class BluetoothAudioManager: ObservableObject {
         }
         
         // Only handle audio devices
-        guard isAudioDevice(device) else {
+        guard Self.isAudioDevice(device) else {
             print("🎧 [BluetoothAudioManager] Device is not an audio device, ignoring")
             return
         }
@@ -514,7 +550,7 @@ class BluetoothAudioManager: ObservableObject {
             return
         }
         
-        guard isAudioDevice(device) else {
+        guard Self.isAudioDevice(device) else {
             return
         }
         
@@ -531,31 +567,18 @@ class BluetoothAudioManager: ObservableObject {
     // MARK: - Device Detection Helpers
     
     /// Determines if a Bluetooth device is an audio device
-    private func isAudioDevice(_ device: IOBluetoothDevice) -> Bool {
-        // Check if device has audio service UUID
-        let audioServiceUUID = IOBluetoothSDPUUID(uuid16: 0x110B)  // Audio Sink
-        let headsetServiceUUID = IOBluetoothSDPUUID(uuid16: 0x1108)  // Headset
-        let handsfreeServiceUUID = IOBluetoothSDPUUID(uuid16: 0x111E)  // Handsfree
-        
-        // Check if device has any audio-related services
-        if device.getServiceRecord(for: audioServiceUUID) != nil {
-            return true
+    private static func isAudioDevice(_ device: IOBluetoothDevice) -> Bool {
+        isAudioDevice(deviceClass: device.classOfDevice) { uuid in
+            device.getServiceRecord(for: IOBluetoothSDPUUID(uuid16: uuid)) != nil
         }
-        if device.getServiceRecord(for: headsetServiceUUID) != nil {
-            return true
-        }
-        if device.getServiceRecord(for: handsfreeServiceUUID) != nil {
-            return true
-        }
-        
-        // Check device class (major class: Audio/Video)
-        let deviceClass = device.classOfDevice
-        let majorClass = (deviceClass >> 8) & 0x1F
-        let audioVideoMajorClass: UInt32 = 0x04
-        
-        return majorClass == audioVideoMajorClass
     }
-    
+
+    static func isAudioDevice(deviceClass: UInt32, hasService: (UInt16) -> Bool) -> Bool {
+        // Audio/Video class already proves the same result; avoid three service lookups.
+        if (deviceClass >> 8) & 0x1F == 0x04 { return true }
+        return [UInt16(0x110B), 0x1108, 0x111E].contains(where: hasService)
+    }
+
     /// Creates a BluetoothAudioDevice model from IOBluetoothDevice
     private func createBluetoothAudioDevice(from device: IOBluetoothDevice) -> BluetoothAudioDevice? {
         let name = device.name ?? "Bluetooth Device"
@@ -2108,6 +2131,9 @@ class BluetoothAudioManager: ObservableObject {
         
         pollingTimer?.invalidate()
         pollingTimer = nil
+        connectionScanGeneration = UUID()
+        connectionScanPending = false
+        initialConnectionScanPending = false
         
         let dnc = DistributedNotificationCenter.default()
         dnc.removeObserver(self)
