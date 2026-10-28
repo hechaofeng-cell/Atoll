@@ -28,6 +28,25 @@ final class CodexTaskLogStateTests: XCTestCase {
         }
     }
 
+    func testDiscoverySelectsNewestMainSessionsBehindNewerHelpers() throws {
+        try withLocalScanner { scanner, root, now in
+            for index in 0..<30 {
+                let url = root.appendingPathComponent("main-\(index).jsonl")
+                try (metadata(source: "cli") + event(index >= 20 ? "task_started" : "task_complete")).write(to: url)
+                try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(Double(index) - 60)], ofItemAtPath: url.path)
+            }
+            for index in 0..<15 {
+                let url = root.appendingPathComponent("helper-\(index).jsonl")
+                try (metadata(source: "subagent") + event("task_started")).write(to: url)
+                try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
+            }
+            let snapshot = scanner.scan(at: now)
+            XCTAssertEqual(snapshot.runningCount, 10)
+            XCTAssertTrue(snapshot.reliable)
+            XCTAssertTrue(snapshot.completions.isEmpty)
+        }
+    }
+
     func testCachedLocalSessionStillUpdatesEachSecondAndBuffersPartialRecords() throws {
         try withLocalScanner { scanner, root, now in
             let url = root.appendingPathComponent("known.jsonl")

@@ -87,21 +87,45 @@ final class CodexTaskLocalScanner: @unchecked Sendable {
             at: root, includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles], errorHandler: { _, _ in failed = true; return true }
         ) else { return nil }
-        var files: [(URL, Date)] = []
+        var files: [(url: URL, modified: Date, order: Int)] = []
         for case let url as URL in enumerator where url.pathExtension == "jsonl" {
             guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]) else {
                 failed = true
                 continue
             }
-            files.append((url, values.contentModificationDate ?? .distantPast))
+            files.append((url, values.contentModificationDate ?? .distantPast, files.count))
         }
         guard !failed else { return nil }
         // Drop metadata for files that no longer exist, but keep known helpers cached.
-        let paths = Set(files.map { $0.0.path })
+        let paths = Set(files.map { $0.url.path })
         mainSessionCache = mainSessionCache.filter { paths.contains($0.key) }
-        files.sort { $0.1 > $1.1 }
+
+        // Build a newest-first heap in linear time, then inspect only as many
+        // entries as needed to find ten main sessions. Preserve discovery order
+        // for equal dates, just like the previous stable sort.
+        func precedes(_ a: Int, _ b: Int) -> Bool {
+            files[a].modified > files[b].modified
+                || (files[a].modified == files[b].modified && files[a].order < files[b].order)
+        }
+        func siftDown(_ start: Int) {
+            var parent = start
+            while parent * 2 + 1 < files.count {
+                var child = parent * 2 + 1
+                if child + 1 < files.count, precedes(child + 1, child) { child += 1 }
+                guard precedes(child, parent) else { break }
+                files.swapAt(parent, child)
+                parent = child
+            }
+        }
+        if files.count > 1 {
+            for index in stride(from: files.count / 2 - 1, through: 0, by: -1) { siftDown(index) }
+        }
         var mainFiles: [URL] = []
-        for (url, _) in files {
+        while !files.isEmpty {
+            let url = files[0].url
+            files.swapAt(0, files.count - 1)
+            files.removeLast()
+            if !files.isEmpty { siftDown(0) }
             guard isMainSession(url) else { continue }
             mainFiles.append(url)
             if mainFiles.count >= Self.trackedFileCount { break }
