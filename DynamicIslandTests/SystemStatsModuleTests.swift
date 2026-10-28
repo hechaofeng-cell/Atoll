@@ -4,6 +4,79 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    @MainActor
+    func testBackgroundSystemReadingsPreserveTransferRatesAndRestartBaselines() {
+        let manager = StatsManager.shared
+        manager.stopMonitoring()
+        manager.startMonitoring()
+        defer { manager.stopMonitoring() }
+        let mb = UInt64(1_048_576)
+        let start = Date(timeIntervalSince1970: 1000)
+        let initial = SystemStatsReading(networkCounters: ["en0": .init(incoming: 100 * mb, outgoing: 50 * mb)],
+                                         disk: (100 * mb, 50 * mb), sampledAt: start)
+        manager.applySystemStats(initial)
+        XCTAssertEqual(manager.networkDownload, 0)
+        XCTAssertEqual(manager.diskRead, 0)
+        let next = SystemStatsReading(networkCounters: ["en0": .init(incoming: 102 * mb, outgoing: 51 * mb)],
+                                      disk: (103 * mb, 54 * mb), sampledAt: start.addingTimeInterval(2))
+        manager.applySystemStats(next)
+        XCTAssertEqual(manager.networkDownload, 1, accuracy: 0.0001)
+        XCTAssertEqual(manager.networkUpload, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(manager.diskRead, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(manager.diskWrite, 2, accuracy: 0.0001)
+        XCTAssertEqual(manager.networkTotals.downloadedMB, 2)
+        XCTAssertEqual(manager.diskTotals.writtenMB, 4)
+        manager.stopMonitoring()
+        manager.startMonitoring()
+        manager.applySystemStats(next)
+        XCTAssertEqual(manager.networkDownload, 0, "Stopped time must not be counted as a burst of traffic.")
+        XCTAssertEqual(manager.diskRead, 0)
+        XCTAssertEqual(manager.networkTotals.downloadedMB, 0)
+    }
+
+    @MainActor
+    func testSystemStatsWorkerDoesNotAccumulateOrPublishAnOldSession() async throws {
+        let manager = StatsManager.shared
+        manager.stopMonitoring()
+        let releaseRead = DispatchSemaphore(value: 0)
+        defer { releaseRead.signal(); manager.stopMonitoring() }
+        let started = expectation(description: "System query runs in background")
+        let published = expectation(description: "Current session publishes")
+        let old = SystemStatsReading(uptime: 999_000_001)
+        let fresh = SystemStatsReading(uptime: 999_000_002)
+        var uptimes: [TimeInterval] = []
+        var sawFresh = false
+        let observation = manager.$cpuUptime.sink { uptime in
+            XCTAssertTrue(Thread.isMainThread)
+            uptimes.append(uptime)
+            if uptime == fresh.uptime, !sawFresh { sawFresh = true; published.fulfill() }
+        }
+        defer { observation.cancel() }
+        manager.startMonitoring()
+        manager.refreshSystemStats {
+            XCTAssertFalse(Thread.isMainThread)
+            started.fulfill()
+            XCTAssertEqual(releaseRead.wait(timeout: .now() + 5), .success)
+            return old
+        }
+        manager.refreshSystemStats {
+            XCTFail("A slow system query must not allow a backlog.")
+            return old
+        }
+        await fulfillment(of: [started], timeout: 2)
+        manager.stopMonitoring()
+        manager.startMonitoring()
+        releaseRead.signal()
+        for _ in 0..<100 {
+            if sawFresh { break }
+            manager.refreshSystemStats { fresh }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await fulfillment(of: [published], timeout: 2)
+        XCTAssertFalse(uptimes.contains(old.uptime))
+        XCTAssertEqual(manager.cpuUptime, fresh.uptime)
+    }
+
     func testDiskCapacityDoesNotQueryEstimatesWhenAvailableSpaceExists() {
         for available in [512, 0, -1] {
             let capacity = StatsManager.diskFreeCapacity(available: available) { _ in

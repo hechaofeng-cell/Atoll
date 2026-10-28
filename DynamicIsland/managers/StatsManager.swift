@@ -359,6 +359,29 @@ struct DiskTotals: Equatable {
     static let zero = DiskTotals(readMB: 0, writtenMB: 0)
 }
 
+struct NetworkInterfaceReading {
+    var name: String
+    var flags: UInt32
+    var bytesIn: UInt64
+    var bytesOut: UInt64
+    var ipv4: String?
+    var ipv6: String?
+}
+
+/// One immutable handoff from the worker. No kernel pointers or accumulated history escape it.
+struct SystemStatsReading {
+    var cpuLoad: host_cpu_load_info?
+    var memory: (usage: Double, breakdown: MemoryBreakdown)?
+    var gpu: GPUMetricsSnapshot = .zero
+    var coreLoad: [integer_t]?
+    var networkCounters: [String: InterfaceByteCounters] = [:]
+    var interfaces: [NetworkInterfaceReading]?
+    var disk: (bytesRead: UInt64, bytesWritten: UInt64) = (0, 0)
+    var loadAverage: LoadAverage?
+    var uptime: TimeInterval = 0
+    var sampledAt = Date()
+}
+
 class StatsManager: ObservableObject {
     // MARK: - Properties
     static let shared = StatsManager()
@@ -402,6 +425,9 @@ class StatsManager: ObservableObject {
     private let diskDevicesQueue = DispatchQueue(label: "com.atoll.stats.diskdevices", qos: .utility)
     // Keep this set until the worker finishes, even across stop/start, to prevent a backlog.
     private var diskDevicesRefreshInFlight = false
+    private let systemStatsQueue = DispatchQueue(label: "com.atoll.stats.system", qos: .utility)
+    private var systemRefreshInFlight = false
+    private var hasSystemBaseline = false
     private var monitoringGeneration = UUID()
     
     // Historical data for graphs (last 30 data points)
@@ -444,16 +470,13 @@ class StatsManager: ObservableObject {
     private var lastCurrentView: String = "other"
     
     // Network monitoring state
-    private var latestNetworkCounters: [String: InterfaceByteCounters] = [:]
     private var previousNetworkStats: (bytesIn: UInt64, bytesOut: UInt64) = (0, 0)
     private var previousTimestamp: Date = Date()
     
     // Disk monitoring state  
     private var previousDiskStats: (bytesRead: UInt64, bytesWritten: UInt64) = (0, 0)
     private var previousCPULoadInfo: host_cpu_load_info?
-    private var previousCpuInfo: processor_info_array_t?
-    private var previousCpuInfoCount: mach_msg_type_number_t = 0
-    private var processorCount: natural_t = 0
+    private var previousCpuInfo: [integer_t]?
     private var previousInterfaceCounters: [String: (bytesIn: UInt64, bytesOut: UInt64)] = [:]
     private var interfaceTotals: [String: NetworkTotals] = [:]
     
@@ -463,7 +486,6 @@ class StatsManager: ObservableObject {
     private let processStatsUpdateInterval: TimeInterval = 2.0
     private let maxProcessEntries: Int = 20
     private var isProcessRefreshInFlight = false
-    private let gpuCollector = GPUInfoCollector()
     // Initialized and accessed only on hardwareQueue, including IOReport setup.
     // Reused across monitoring sessions; the frequency baseline holds only one sample.
     private lazy var cpuSensorCollector = CPUSensorCollector()
@@ -484,14 +506,8 @@ class StatsManager: ObservableObject {
         diskReadHistory = []
         diskWriteHistory = []
         
-        // Initialize baseline network stats
-        let initialStats = getNetworkStats()
-        previousNetworkStats = initialStats
+        // The first background reading seeds transfer baselines; initialization performs no scan.
         previousTimestamp = Date()
-        
-        // Initialize baseline disk stats
-        let initialDiskStats = getDiskStats()
-        previousDiskStats = initialDiskStats
 
         Defaults.publisher(.statsUpdateInterval, options: []).sink { [weak self] change in
             self?.handleUpdateIntervalChange(change.newValue)
@@ -515,6 +531,7 @@ class StatsManager: ObservableObject {
         stopMonitoring()
         delayedStartTimer?.invalidate()
         delayedStopTimer?.invalidate()
+        mach_port_deallocate(mach_task_self_, hostPort)
     }
     
     // MARK: - Smart Monitoring
@@ -578,13 +595,8 @@ class StatsManager: ObservableObject {
         
         print("StatsManager: Starting monitoring...")
         
-        // Reset baseline for accurate measurement
-        let initialStats = getNetworkStats()
-        previousNetworkStats = initialStats
-        
-        let initialDiskStats = getDiskStats()
-        previousDiskStats = initialDiskStats
-        
+        // Seed on the worker's first reading so stopped time is never counted as traffic.
+        hasSystemBaseline = false
         previousTimestamp = Date()
         
         monitoringGeneration = UUID()
@@ -624,13 +636,8 @@ class StatsManager: ObservableObject {
         cachedProcessStats.removeAll()
         lastProcessStatsUpdate = .distantPast
         previousCPULoadInfo = nil
-        if let previousCpuInfo {
-            let size = vm_size_t(previousCpuInfoCount) * vm_size_t(MemoryLayout<integer_t>.size)
-            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: previousCpuInfo), size)
-        }
         previousCpuInfo = nil
-        previousCpuInfoCount = 0
-        processorCount = 0
+        hasSystemBaseline = false
         topCPUProcesses = []
         cpuCoreUsage = []
         networkInterfaces = []
@@ -699,18 +706,64 @@ class StatsManager: ObservableObject {
     // MARK: - Private Methods
     @MainActor
     private func updateSystemStats() {
-        guard isMonitoring else { return }
-        let cpuMetrics = getCPULoadBreakdown()
+        refreshSystemStats()
+    }
+
+    @MainActor
+    func refreshSystemStats(collect: (@Sendable () -> SystemStatsReading)? = nil) {
+        guard isMonitoring, !systemRefreshInFlight else { return }
+        systemRefreshInFlight = true
+        let generation = monitoringGeneration
+        let port = hostPort
+        let memory = totalPhysicalMemory
+        let read = collect ?? { Self.collectSystemStats(hostPort: port, totalPhysicalMemory: memory) }
+        let publish: @MainActor @Sendable (SystemStatsReading) -> Void = { [weak self] reading in
+            guard let self else { return }
+            self.systemRefreshInFlight = false
+            guard self.isMonitoring, self.monitoringGeneration == generation else { return }
+            self.applySystemStats(reading)
+        }
+        systemStatsQueue.async {
+            let reading = read()
+            DispatchQueue.main.async { publish(reading) }
+        }
+    }
+
+    private static func collectSystemStats(hostPort: mach_port_t, totalPhysicalMemory: UInt64) -> SystemStatsReading {
+        let cpu = readCPULoad(hostPort: hostPort)
+        let memory = getMemorySnapshot(hostPort: hostPort, totalPhysicalMemory: totalPhysicalMemory)
+        let gpu = getGPUMetrics()
+        let cores = readCPUCoreLoad(hostPort: hostPort)
+        let counters = SystemTransferCounters.network()
+        let sampledAt = Date()
+        return SystemStatsReading(cpuLoad: cpu, memory: memory, gpu: gpu, coreLoad: cores,
+                                  networkCounters: counters, interfaces: readNetworkInterfaces(counters: counters),
+                                  disk: getDiskStats(), loadAverage: getLoadAverage(),
+                                  uptime: ProcessInfo.processInfo.systemUptime, sampledAt: sampledAt)
+    }
+
+    @MainActor
+    func applySystemStats(_ reading: SystemStatsReading) {
+        let cpuMetrics = getCPULoadBreakdown(info: reading.cpuLoad)
         let newCpuUsage = cpuMetrics.activeUsage
-        let memorySnapshot = getMemorySnapshot()
+        let memorySnapshot = reading.memory ?? (memoryUsage, memoryBreakdown)
         let newMemoryUsage = memorySnapshot.usage
-        let gpuSnapshot = getGPUMetrics()
+        let gpuSnapshot = reading.gpu
         let newGpuUsage = gpuSnapshot.usage
-        let coreUsage = collectCPUCoreUsage()
-        
-        // Calculate network speeds
-        let currentNetworkStats = getNetworkStats()
-        let currentTime = Date()
+        let coreUsage = collectCPUCoreUsage(cpuInfo: reading.coreLoad)
+
+        let currentNetworkStats = reading.networkCounters.filter { $0.key.hasPrefix("en") }.values.reduce(into: (bytesIn: UInt64(0), bytesOut: UInt64(0))) { result, counters in
+            result.bytesIn &+= counters.incoming
+            result.bytesOut &+= counters.outgoing
+        }
+        let currentDiskStats = reading.disk
+        let currentTime = reading.sampledAt
+        if !hasSystemBaseline {
+            previousNetworkStats = currentNetworkStats
+            previousDiskStats = currentDiskStats
+            previousTimestamp = currentTime
+            hasSystemBaseline = true
+        }
         let timeInterval = currentTime.timeIntervalSince(previousTimestamp)
         
         var downloadSpeed: Double = 0.0
@@ -730,7 +783,6 @@ class StatsManager: ObservableObject {
         }
         
         // Calculate disk speeds
-        let currentDiskStats = getDiskStats()
         var readSpeed: Double = 0.0
         var writeSpeed: Double = 0.0
         var bytesRead: UInt64 = 0
@@ -780,14 +832,14 @@ class StatsManager: ObservableObject {
         lastUpdated = Date()
         cpuBreakdown = cpuMetrics
         memoryBreakdown = memorySnapshot.breakdown
-        cpuLoadAverage = getLoadAverage()
+        if let loadAverage = reading.loadAverage { cpuLoadAverage = loadAverage }
         if gpuDevices != gpuSnapshot.devices {
             gpuDevices = gpuSnapshot.devices
         }
         if cpuCoreUsage != coreUsage {
             cpuCoreUsage = coreUsage
         }
-        cpuUptime = ProcessInfo.processInfo.systemUptime
+        cpuUptime = reading.uptime
         
         // Update history arrays (sliding window)
         updateHistory(value: newCpuUsage, history: &cpuHistory)
@@ -804,7 +856,7 @@ class StatsManager: ObservableObject {
         previousNetworkStats = currentNetworkStats
         previousDiskStats = currentDiskStats
         previousTimestamp = currentTime
-        networkInterfaces = collectNetworkInterfaces(deltaTime: timeInterval)
+        networkInterfaces = collectNetworkInterfaces(reading.interfaces, deltaTime: timeInterval)
         refreshDiskDevices()
         refreshHardwareStats()
         if shouldMonitorForStats || compactDetailsVisible || lastNotchState == "open" || !Defaults[.showCollapsedStats] {
@@ -885,7 +937,7 @@ class StatsManager: ObservableObject {
     
     // MARK: - System Monitoring Functions
     
-    private func getCPULoadBreakdown() -> CPULoadBreakdown {
+    private static func readCPULoad(hostPort: mach_port_t) -> host_cpu_load_info? {
         var info = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
 
@@ -895,10 +947,11 @@ class StatsManager: ObservableObject {
             }
         }
 
-        guard result == KERN_SUCCESS else {
-            return cpuBreakdown
-        }
+        return result == KERN_SUCCESS ? info : nil
+    }
 
+    private func getCPULoadBreakdown(info: host_cpu_load_info?) -> CPULoadBreakdown {
+        guard let info else { return cpuBreakdown }
         let clamped: (Double) -> Double = { value in
             return min(max(value, 0), 100)
         }
@@ -944,19 +997,17 @@ class StatsManager: ObservableObject {
         return breakdown
     }
 
-    private func getLoadAverage() -> LoadAverage {
+    private static func getLoadAverage() -> LoadAverage? {
         var loads = [Double](repeating: 0, count: 3)
         let result = loads.withUnsafeMutableBufferPointer { buffer -> Int32 in
             guard let baseAddress = buffer.baseAddress else { return 0 }
             return getloadavg(baseAddress, 3)
         }
-        guard result == 3 else {
-            return cpuLoadAverage
-        }
+        guard result == 3 else { return nil }
         return LoadAverage(oneMinute: loads[0], fiveMinutes: loads[1], fifteenMinutes: loads[2])
     }
     
-    private func getMemorySnapshot() -> (usage: Double, breakdown: MemoryBreakdown) {
+    private static func getMemorySnapshot(hostPort: mach_port_t, totalPhysicalMemory: UInt64) -> (usage: Double, breakdown: MemoryBreakdown)? {
         // Memory usage monitoring using host_statistics64
         var vmStatistics = vm_statistics64()
         var size = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
@@ -968,7 +1019,7 @@ class StatsManager: ObservableObject {
         }
         
         guard vmResult == KERN_SUCCESS else {
-            return (memoryUsage, memoryBreakdown)
+            return nil
         }
         
         let pageSize = UInt64(vm_kernel_page_size)
@@ -1040,8 +1091,8 @@ class StatsManager: ObservableObject {
         return (min(100.0, max(0.0, usage)), breakdown)
     }
     
-    private func getGPUMetrics() -> GPUMetricsSnapshot {
-        let devices = gpuCollector.collectDevices()
+    private static func getGPUMetrics() -> GPUMetricsSnapshot {
+        let devices = GPUInfoCollector().collectDevices()
         guard !devices.isEmpty else {
             return .zero
         }
@@ -1055,19 +1106,28 @@ class StatsManager: ObservableObject {
         return GPUMetricsSnapshot(usage: usage, devices: devices)
     }
 
-    private func collectCPUCoreUsage() -> [CPUCoreUsage] {
+    private static func readCPUCoreLoad(hostPort: mach_port_t) -> [integer_t]? {
         var cpuInfo: processor_info_array_t?
         var numCpuInfo: mach_msg_type_number_t = 0
         var numCPUsU: natural_t = 0
         let result = host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &numCPUsU, &cpuInfo, &numCpuInfo)
-        guard result == KERN_SUCCESS, let cpuInfo else {
-            return cpuCoreUsage
+        defer {
+            if let cpuInfo {
+                let size = vm_size_t(numCpuInfo) * vm_size_t(MemoryLayout<integer_t>.size)
+                vm_deallocate(mach_task_self_, vm_address_t(bitPattern: cpuInfo), size)
+            }
         }
-        let cpuCount = Int(numCPUsU)
+        guard result == KERN_SUCCESS, let cpuInfo else { return nil }
+        return Array(UnsafeBufferPointer(start: cpuInfo, count: Int(numCpuInfo)))
+    }
+
+    private func collectCPUCoreUsage(cpuInfo: [integer_t]?) -> [CPUCoreUsage] {
+        guard let cpuInfo else { return cpuCoreUsage }
+        let cpuCount = cpuInfo.count / Int(CPU_STATE_MAX)
         var usages: [CPUCoreUsage] = []
         usages.reserveCapacity(cpuCount)
         let cpuStateMax = Int(CPU_STATE_MAX)
-        if let previousCpuInfo {
+        if let previousCpuInfo, previousCpuInfo.count == cpuInfo.count {
             for cpu in 0..<cpuCount {
                 let base = cpu * cpuStateMax
                 let user = cpuInfo[base + Int(CPU_STATE_USER)] - previousCpuInfo[base + Int(CPU_STATE_USER)]
@@ -1092,42 +1152,28 @@ class StatsManager: ObservableObject {
                 usages.append(CPUCoreUsage(id: cpu, usage: max(0, min(percent * 100, 100))))
             }
         }
-        if let previousCpuInfo {
-            let size = vm_size_t(previousCpuInfoCount) * vm_size_t(MemoryLayout<integer_t>.size)
-            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: previousCpuInfo), size)
-        }
         previousCpuInfo = cpuInfo
-        previousCpuInfoCount = numCpuInfo
-        processorCount = numCPUsU
         return usages
     }
 
-    private func collectNetworkInterfaces(deltaTime: TimeInterval) -> [NetworkInterfaceMetrics] {
+    private static func readNetworkInterfaces(counters: [String: InterfaceByteCounters]) -> [NetworkInterfaceReading]? {
         var interfacesPointer: UnsafeMutablePointer<ifaddrs>? = nil
         guard getifaddrs(&interfacesPointer) == 0, let startPointer = interfacesPointer else {
-            return networkInterfaces
+            return nil
         }
         defer { freeifaddrs(startPointer) }
-        struct InterfaceAccumulator {
-            var name: String
-            var flags: UInt32
-            var bytesIn: UInt64
-            var bytesOut: UInt64
-            var ipv4: String?
-            var ipv6: String?
-        }
-        var accumulators: [String: InterfaceAccumulator] = [:]
+        var accumulators: [String: NetworkInterfaceReading] = [:]
         var pointer: UnsafeMutablePointer<ifaddrs>? = startPointer
         while let current = pointer {
             let interface = current.pointee
             let name = String(cString: interface.ifa_name)
-            var accumulator = accumulators[name] ?? InterfaceAccumulator(name: name, flags: interface.ifa_flags, bytesIn: 0, bytesOut: 0, ipv4: nil, ipv6: nil)
+            var accumulator = accumulators[name] ?? NetworkInterfaceReading(name: name, flags: interface.ifa_flags, bytesIn: 0, bytesOut: 0, ipv4: nil, ipv6: nil)
             if let addr = interface.ifa_addr {
                 switch Int32(addr.pointee.sa_family) {
                 case AF_LINK:
                     if let data = interface.ifa_data?.assumingMemoryBound(to: if_data.self) {
-                        accumulator.bytesIn = latestNetworkCounters[name]?.incoming ?? UInt64(data.pointee.ifi_ibytes)
-                        accumulator.bytesOut = latestNetworkCounters[name]?.outgoing ?? UInt64(data.pointee.ifi_obytes)
+                        accumulator.bytesIn = counters[name]?.incoming ?? UInt64(data.pointee.ifi_ibytes)
+                        accumulator.bytesOut = counters[name]?.outgoing ?? UInt64(data.pointee.ifi_obytes)
                     }
                 case AF_INET:
                     accumulator.ipv4 = stringFromSockaddr(addr)
@@ -1140,9 +1186,14 @@ class StatsManager: ObservableObject {
             accumulators[name] = accumulator
             pointer = interface.ifa_next
         }
+        return Array(accumulators.values)
+    }
+
+    private func collectNetworkInterfaces(_ readings: [NetworkInterfaceReading]?, deltaTime: TimeInterval) -> [NetworkInterfaceMetrics] {
+        guard let readings else { return networkInterfaces }
         var results: [NetworkInterfaceMetrics] = []
         var updatedCounters: [String: (bytesIn: UInt64, bytesOut: UInt64)] = [:]
-        for accumulator in accumulators.values {
+        for accumulator in readings {
             guard shouldIncludeInterface(name: accumulator.name) else { continue }
             let previous = previousInterfaceCounters[accumulator.name] ?? (accumulator.bytesIn, accumulator.bytesOut)
             let deltaIn = accumulator.bytesIn >= previous.bytesIn ? accumulator.bytesIn - previous.bytesIn : 0
@@ -1256,7 +1307,7 @@ class StatsManager: ObservableObject {
         return max(try readFallback(.volumeAvailableCapacityForOpportunisticUsageKey) ?? 0, 0)
     }
 
-    private func stringFromSockaddr(_ addressPointer: UnsafePointer<sockaddr>?) -> String? {
+    private static func stringFromSockaddr(_ addressPointer: UnsafePointer<sockaddr>?) -> String? {
         guard let addressPointer else { return nil }
         let family = Int32(addressPointer.pointee.sa_family)
         switch family {
@@ -1353,16 +1404,7 @@ class StatsManager: ObservableObject {
         }
     }
     
-    private func getNetworkStats() -> (bytesIn: UInt64, bytesOut: UInt64) {
-        latestNetworkCounters = SystemTransferCounters.network()
-        let physical = latestNetworkCounters.filter { $0.key.hasPrefix("en") }
-        return physical.values.reduce(into: (bytesIn: UInt64(0), bytesOut: UInt64(0))) { result, counters in
-            result.bytesIn &+= counters.incoming
-            result.bytesOut &+= counters.outgoing
-        }
-    }
-    
-    private func getDiskStats() -> (bytesRead: UInt64, bytesWritten: UInt64) {
+    private static func getDiskStats() -> (bytesRead: UInt64, bytesWritten: UInt64) {
         // Use IOKit to get disk I/O statistics from IOStorage service
         var totalBytesRead: UInt64 = 0
         var totalBytesWritten: UInt64 = 0
@@ -1384,12 +1426,7 @@ class StatsManager: ObservableObject {
                 service = IOIteratorNext(iterator)
             }
             
-            var properties: Unmanaged<CFMutableDictionary>?
-            let propertiesResult = IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0)
-            
-            guard propertiesResult == KERN_SUCCESS,
-                  let props = properties?.takeRetainedValue() as? [String: Any],
-                  let statistics = props["Statistics"] as? [String: Any] else {
+            guard let statistics = IORegistryEntryCreateCFProperty(service, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else {
                 continue
             }
             
