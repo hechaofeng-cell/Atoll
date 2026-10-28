@@ -99,6 +99,36 @@ final class ClipboardHistoryPersistenceTests: XCTestCase {
 
     // MARK: - Image bytes
 
+    func testCapturedImageIsComparedWithoutRereadingTheNewImage() {
+        Defaults[.persistClipboardHistory] = false
+        let first = ClipboardItem(imageData: Data([1]))
+        let second = ClipboardItem(imageData: Data([2]))
+        var reads: [UUID] = []
+        let duplicate = ClipboardCapture.image(Data([2])).isDuplicate(in: [first, second]) { item in
+            reads.append(item.id)
+            return item.id == first.id ? Data([1]) : Data([2])
+        }
+        XCTAssertTrue(duplicate)
+        XCTAssertEqual(reads, [first.id, second.id])
+        XCTAssertFalse(ClipboardCapture.image(Data([3])).isDuplicate(in: [first, second]))
+        ClipboardItem.pruneInMemoryImages(keeping: [])
+    }
+
+    func testFileCapturePreservesFallbackForMissingFiles() {
+        let fallback = ClipboardItem(stringData: "copied text", type: .text)
+        let capture = ClipboardCapture.files([temporaryDirectory.appendingPathComponent("missing.png")], fallback: fallback)
+        XCTAssertEqual(capture.resolvingFiles()?.makeItem()?.stringData, "copied text")
+        XCTAssertNil(ClipboardCapture.files([], fallback: nil).resolvingFiles())
+    }
+
+    func testCapturedRichTextDoesNotMatchPlainTextOrDifferentFormatting() {
+        let rich = ClipboardItem(rtfData: Data([1]), plainText: "hello")
+        let plain = ClipboardItem(stringData: "hello", type: .text)
+        let differentStyle = ClipboardItem(rtfData: Data([2]), plainText: "hello")
+        XCTAssertFalse(ClipboardCapture.item(rich).isDuplicate(in: [plain, differentStyle]))
+        XCTAssertTrue(ClipboardCapture.item(rich).isDuplicate(in: [rich]))
+    }
+
     /// The setting's wording promises nothing reaches disk. A PNG of whatever
     /// was copied is the most sensitive thing here, and it used to be written
     /// unconditionally.

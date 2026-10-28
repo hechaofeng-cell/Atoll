@@ -204,6 +204,55 @@ enum ClipboardItemType: String, CaseIterable, Codable {
     }
 }
 
+/// Captured pasteboard values are immutable. File reads and duplicate checks run
+/// on the clipboard worker; image persistence still follows the current setting
+/// on the main thread only after the item has been accepted.
+enum ClipboardCapture {
+    case item(ClipboardItem)
+    case image(Data)
+    case files([URL], fallback: ClipboardItem?)
+
+    func resolvingFiles() -> ClipboardCapture? {
+        guard case let .files(urls, fallback) = self else { return self }
+        let realURLs = urls.filter {
+            $0.isFileURL && !$0.path.contains("/.file/id=") && !$0.path.contains("/tmp/")
+                && !$0.path.hasPrefix("/private/var/") && !$0.path.contains("/ClipboardViewer")
+                && FileManager.default.fileExists(atPath: $0.path)
+        }
+        guard !realURLs.isEmpty else { return fallback.map(Self.item) }
+        let extensions = ["jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "webp", "heic", "heif"]
+        if let image = realURLs.first(where: { extensions.contains($0.pathExtension.lowercased()) }),
+           let data = try? Data(contentsOf: image) { return .image(data) }
+        return .item(ClipboardItem(fileURLs: realURLs.map(\.absoluteString)))
+    }
+
+    func isDuplicate(in history: [ClipboardItem], readImage: (ClipboardItem) -> Data? = { $0.getImageData() }) -> Bool {
+        switch self {
+        case .image(let data):
+            return history.contains { $0.type == .image && readImage($0) == data }
+        case .item(let item):
+            return history.contains { existing in
+                guard existing.type == item.type else { return false }
+                switch item.type {
+                case .text, .url, .unknown: return existing.stringData == item.stringData
+                case .file: return existing.fileURLs == item.fileURLs
+                case .rtf: return existing.stringData == item.stringData && existing.rtfData == item.rtfData
+                case .image: return readImage(existing) == readImage(item)
+                }
+            }
+        case .files: return false // Resolve file references on the worker first.
+        }
+    }
+
+    func makeItem() -> ClipboardItem? {
+        switch self {
+        case .item(let item): return item
+        case .image(let data): return ClipboardItem(imageData: data)
+        case .files: return nil
+        }
+    }
+}
+
 class ClipboardManager: ObservableObject {
     static let shared = ClipboardManager()
     
@@ -218,6 +267,9 @@ class ClipboardManager: ObservableObject {
     private var dragResetWork: DispatchWorkItem?
 
     private var timer: Timer?
+    private let processingQueue = DispatchQueue(label: "com.atoll.clipboard.processing", qos: .utility)
+    private var isProcessingClipboard = false
+    private var monitoringGeneration = UUID()
     private var lastChangeCount: Int = 0
     private var persistenceCancellable: AnyCancellable?
     
@@ -375,12 +427,15 @@ class ClipboardManager: ObservableObject {
         guard !isMonitoring else { return }
         
         isMonitoring = true
+        monitoringGeneration = UUID()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.checkClipboard()
         }
     }
     
     func stopMonitoring() {
+        monitoringGeneration = UUID()
+        isProcessingClipboard = false
         isMonitoring = false
         timer?.invalidate()
         timer = nil
@@ -560,75 +615,46 @@ class ClipboardManager: ObservableObject {
     // MARK: - Private Methods
     
     private func checkClipboard() {
+        guard !isProcessingClipboard else { return }
         let currentChangeCount = NSPasteboard.general.changeCount
-        
         guard currentChangeCount != lastChangeCount else { return }
         lastChangeCount = currentChangeCount
-        
-        guard let clipboardItem = getCurrentClipboardItem() else { return }
-        
-        // Don't add duplicate items
-        if !clipboardHistory.contains(where: { isSameContent($0, clipboardItem) }) {
-            addToHistory(clipboardItem)
+        guard let capture = getCurrentClipboardItem() else { return }
+        isProcessingClipboard = true
+        processCapture(capture, generation: monitoringGeneration)
+    }
+
+    private func processCapture(_ capture: ClipboardCapture, generation: UUID) {
+        let history = clipboardHistory
+        let historyIDs = history.map(\.id)
+        processingQueue.async { [weak self] in
+            let resolved = capture.resolvingFiles()
+            let duplicate = resolved?.isDuplicate(in: history) ?? false
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isMonitoring, self.monitoringGeneration == generation else { return }
+                if let resolved, self.clipboardHistory.map(\.id) != historyIDs {
+                    self.processCapture(resolved, generation: generation)
+                    return
+                }
+                self.isProcessingClipboard = false
+                if !duplicate, let item = resolved?.makeItem() { self.addToHistory(item) }
+            }
         }
     }
-    
-    private func getCurrentClipboardItem() -> ClipboardItem? {
+
+    private func getCurrentClipboardItem() -> ClipboardCapture? {
         let pasteboard = NSPasteboard.general
-        
-        // Step 1: Check what types are available
         let hasFileURLs = pasteboard.canReadObject(forClasses: [NSURL.self], options: nil)
-        let hasImageData = pasteboard.data(forType: .png) != nil || 
-                          pasteboard.data(forType: .tiff) != nil || 
-                          pasteboard.data(forType: NSPasteboard.PasteboardType("public.jpeg")) != nil
-        let hasString = pasteboard.string(forType: .string) != nil
-        
-        // Step 2: Smart detection based on context
-        
-        // Priority 1: If there are file URLs AND the files are actual image files, treat as image files (from Finder)
-        if hasFileURLs {
-            if let fileURLs = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
-                let realFileURLs = fileURLs.filter { url in
-                    return url.isFileURL && 
-                           !url.path.contains("/.file/id=") && 
-                           !url.path.contains("/tmp/") && 
-                           !url.path.hasPrefix("/private/var/") && 
-                           !url.path.contains("/ClipboardViewer") && 
-                           FileManager.default.fileExists(atPath: url.path)
-                }
-                
-                if !realFileURLs.isEmpty {
-                    // Check if these are image files - if so, try to load the actual image data
-                    let imageExtensions = ["jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "webp", "heic", "heif"]
-                    let imageFiles = realFileURLs.filter { url in
-                        imageExtensions.contains(url.pathExtension.lowercased())
-                    }
-                    
-                    // If we have image files from Finder, load the actual image data
-                    if !imageFiles.isEmpty, let firstImageURL = imageFiles.first {
-                        if let imageData = try? Data(contentsOf: firstImageURL) {
-                            return ClipboardItem(imageData: imageData)
-                        }
-                    }
-                    
-                    // Otherwise, treat as file(s)
-                    let urlStrings = realFileURLs.map { $0.absoluteString }
-                    return ClipboardItem(fileURLs: urlStrings)
-                }
-            }
+        let fileURLs = hasFileURLs ? (pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] ?? []) : []
+        // Read each pasteboard representation at most once. No file access here.
+        let imageData = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff)
+            ?? pasteboard.data(forType: NSPasteboard.PasteboardType("public.jpeg"))
+        let hasImageData = imageData != nil
+        if !hasFileURLs, let imageData { return .image(imageData) }
+        func fallback(_ item: ClipboardItem?) -> ClipboardCapture? {
+            hasFileURLs ? .files(fileURLs, fallback: item) : item.map(ClipboardCapture.item)
         }
-        
-        // Priority 2: If there's ONLY image data without file URLs (screenshots, direct image paste)
-        if hasImageData && !hasFileURLs {
-            if let imageData = pasteboard.data(forType: .png) {
-                return ClipboardItem(imageData: imageData)
-            } else if let imageData = pasteboard.data(forType: .tiff) {
-                return ClipboardItem(imageData: imageData)
-            } else if let imageData = pasteboard.data(forType: NSPasteboard.PasteboardType("public.jpeg")) {
-                return ClipboardItem(imageData: imageData)
-            }
-        }
-        
+
         // Resolve any rich representation up front so the URL branch below can defer to it:
         // a formatted URL selection (e.g. a link copied from a rich-text editor or web page)
         // exposes an `https://` string *and* RTF/HTML, and must not be flattened to a bare URL.
@@ -639,7 +665,7 @@ class ClipboardManager: ObservableObject {
         if let string = pasteboard.string(forType: .string), !string.isEmpty,
            richText == nil,
            string.hasPrefix("http://") || string.hasPrefix("https://") {
-            return ClipboardItem(stringData: string, type: .url)
+            return fallback(ClipboardItem(stringData: string, type: .url))
         }
 
         // Priority 4: Rich text. Must come before plain text: any rich copy also exposes a
@@ -650,90 +676,46 @@ class ClipboardManager: ObservableObject {
         // web pages) put `public.html` on the pasteboard but no `public.rtf`, so without this
         // step the common "copy from a web page" case would still drop as plain text.
         if let richText {
-            return ClipboardItem(rtfData: richText.rtf, plainText: richText.plain)
+            return fallback(ClipboardItem(rtfData: richText.rtf, plainText: richText.plain))
         }
 
         // Priority 5: Plain text
         if let string = pasteboard.string(forType: .string), !string.isEmpty {
-            return ClipboardItem(stringData: string, type: .text)
+            return fallback(ClipboardItem(stringData: string, type: .text))
         }
 
         // Priority 6: If we have image data WITH file URLs (document thumbnails),
         // this is likely a document with a preview - ignore the thumbnail and treat as unknown
         if hasImageData && hasFileURLs {
             // This is likely a document with a thumbnail preview - we don't want the thumbnail
-            return nil
+            return fallback(nil)
         }
 
         // Priority 7: URL strings
         if let url = pasteboard.string(forType: .URL) {
-            return ClipboardItem(stringData: url, type: .url)
+            return fallback(ClipboardItem(stringData: url, type: .url))
         }
         
-        return nil
+        return fallback(nil)
     }
     
     private func addToHistory(_ item: ClipboardItem) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            
-            // Remove any existing items with the same data
-            let itemsToRemove = self.clipboardHistory.filter { existingItem in
-                return self.isSameContent(existingItem, item)
-            }
-            
-            // Clean up files for items being removed
-            for oldItem in itemsToRemove {
-                if let fileName = oldItem.imageFileName {
-                    let fileURL = ClipboardManager.clipboardDataDirectory.appendingPathComponent(fileName)
-                    try? FileManager.default.removeItem(at: fileURL)
-                }
-            }
-            
-            self.clipboardHistory.removeAll { existingItem in
-                return self.isSameContent(existingItem, item)
-            }
-            
-            // Add to beginning of array
-            self.clipboardHistory.insert(item, at: 0)
-            self.lastCopiedItemDate = item.timestamp
-            
-            // Keep only the most recent items and clean up old files
-            let itemsToDelete = Array(self.clipboardHistory.dropFirst(self.maxHistoryItems))
-            for oldItem in itemsToDelete {
-                if let fileName = oldItem.imageFileName {
-                    let fileURL = ClipboardManager.clipboardDataDirectory.appendingPathComponent(fileName)
-                    try? FileManager.default.removeItem(at: fileURL)
-                }
-            }
-            
-            if self.clipboardHistory.count > self.maxHistoryItems {
-                self.clipboardHistory = Array(self.clipboardHistory.prefix(self.maxHistoryItems))
-            }
-            
-            self.saveHistoryToDefaults()
+        // Duplicate checking has already completed against this exact history.
+        clipboardHistory.insert(item, at: 0)
+        lastCopiedItemDate = item.timestamp
+        let itemsToDelete = Array(clipboardHistory.dropFirst(maxHistoryItems))
+        if clipboardHistory.count > maxHistoryItems {
+            clipboardHistory = Array(clipboardHistory.prefix(maxHistoryItems))
         }
-    }
-    
-    // Helper to compare clipboard items for duplicates
-    private func isSameContent(_ item1: ClipboardItem, _ item2: ClipboardItem) -> Bool {
-        if item1.type != item2.type { return false }
-        
-        switch item1.type {
-        case .text, .url, .unknown:
-            return item1.stringData == item2.stringData
-        case .image:
-            // For images, compare the actual data if both are available
-            let data1 = item1.getImageData()
-            let data2 = item2.getImageData()
-            return data1 == data2
-        case .file:
-            return item1.fileURLs == item2.fileURLs
-        case .rtf:
-            return item1.stringData == item2.stringData && item1.rtfData == item2.rtfData
+        let filesToDelete = itemsToDelete.compactMap { $0.imageFileName }.map {
+            Self.clipboardDataDirectory.appendingPathComponent($0)
         }
+        processingQueue.async {
+            for url in filesToDelete { try? FileManager.default.removeItem(at: url) }
+        }
+        saveHistoryToDefaults()
     }
-    
+
     // Clean up old image files that are no longer referenced
     private func cleanupOldFiles() {
         guard let files = try? FileManager.default.contentsOfDirectory(at: ClipboardManager.clipboardDataDirectory, includingPropertiesForKeys: nil) else { return }
