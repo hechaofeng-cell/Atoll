@@ -4,6 +4,18 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    func testSiriWindowDetectionKeepsOwnerAndHeightRules() {
+        let owner = kCGWindowOwnerName as String
+        let bounds = kCGWindowBounds as String
+        XCTAssertFalse(SiriVisibilityMonitor.containsSiriWindow([[owner: "Other App", bounds: ["Height": 900]]]))
+        XCTAssertFalse(SiriVisibilityMonitor.containsSiriWindow([[owner: "Siri", bounds: ["Height": 400]]]))
+        XCTAssertFalse(SiriVisibilityMonitor.containsSiriWindow([[owner: "Siri"]]))
+        XCTAssertTrue(SiriVisibilityMonitor.containsSiriWindow([
+            [owner: "Other App", bounds: ["Height": 900]],
+            [owner: "Siri", bounds: ["Height": 401]]
+        ]))
+    }
+
     func testBrightnessReadUsesCurrentDisplayWithoutExtraQueries() {
         var displays: [CGDirectDisplayID] = []
         let reading = SystemBrightnessController.readBrightnessViaDisplayServices(displayID: 7, read: { display in

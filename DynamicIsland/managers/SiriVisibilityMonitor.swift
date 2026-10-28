@@ -27,6 +27,12 @@ final class SiriVisibilityMonitor: ObservableObject {
     @Published private(set) var isSiriVisible = false
     
     private var monitoringTimer: Timer?
+    private let windowQueryQueue = DispatchQueue(label: "com.atoll.siri.windows", qos: .utility)
+    private var windowQueryInFlight = false
+    private var monitoringGeneration = UUID()
+    private let workspaceCenter = NSWorkspace.shared.notificationCenter
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var powerObserver: NSObjectProtocol?
     private var lastSiriState = false
     private var isScreenLocked = false
     private var isDisplayOn = true
@@ -62,18 +68,17 @@ final class SiriVisibilityMonitor: ObservableObject {
             .store(in: &cancellables)
             
         // Observe display sleep/wake
-        let workspaceCenter = NSWorkspace.shared.notificationCenter
-        workspaceCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+        workspaceObservers.append(workspaceCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isDisplayOn = false
             self?.updateMonitoringState()
-        }
-        workspaceCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+        })
+        workspaceObservers.append(workspaceCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.isDisplayOn = true
             self?.updateMonitoringState()
-        }
+        })
 
         // Observe power state
-        NotificationCenter.default.addObserver(forName: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+        powerObserver = NotificationCenter.default.addObserver(forName: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
             self?.isInLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
             self?.updateMonitoringState()
         }
@@ -150,6 +155,7 @@ final class SiriVisibilityMonitor: ObservableObject {
         // Restart timer if interval changed or if it was nil
         if monitoringTimer?.timeInterval != currentInterval {
             monitoringTimer?.invalidate()
+            monitoringGeneration = UUID()
             monitoringTimer = Timer.scheduledTimer(withTimeInterval: currentInterval, repeats: true) { [weak self] _ in
                 self?.checkSiriVisibility()
             }
@@ -160,11 +166,27 @@ final class SiriVisibilityMonitor: ObservableObject {
     func stopMonitoring() {
         monitoringTimer?.invalidate()
         monitoringTimer = nil
+        monitoringGeneration = UUID()
     }
-    
+
     private func checkSiriVisibility() {
-        let isSiriActive = detectSiriWindow()
-        
+        guard monitoringTimer != nil, !windowQueryInFlight else { return }
+        windowQueryInFlight = true
+        let generation = monitoringGeneration
+        let publish: @MainActor @Sendable (Bool) -> Void = { [weak self] active in
+            guard let self else { return }
+            self.windowQueryInFlight = false
+            guard self.monitoringTimer != nil, self.monitoringGeneration == generation,
+                  self.isScreenLocked, self.isDisplayOn else { return }
+            self.applySiriVisibility(active)
+        }
+        windowQueryQueue.async {
+            let visible = Self.detectSiriWindow()
+            DispatchQueue.main.async { publish(visible) }
+        }
+    }
+
+    private func applySiriVisibility(_ isSiriActive: Bool) {
         if isSiriActive {
             // Siri is found: Update state immediately
             disappearanceConfirmationCount = 0
@@ -191,22 +213,32 @@ final class SiriVisibilityMonitor: ObservableObject {
         startMonitoring()
     }
     
-    private func detectSiriWindow() -> Bool {
+    nonisolated private static func detectSiriWindow() -> Bool {
         let options = CGWindowListOption(arrayLiteral: .optionOnScreenOnly)
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         
-        return windowList.contains { window in
-            let owner = window[kCGWindowOwnerName as String] as? String ?? ""
+        return containsSiriWindow(windowList)
+    }
+
+    nonisolated static func containsSiriWindow(_ windows: [[String: Any]]) -> Bool {
+        windows.contains { window in
+            guard window[kCGWindowOwnerName as String] as? String == "Siri" else { return false }
             let bounds = window[kCGWindowBounds as String] as? [String: Int] ?? [:]
             let height = bounds["Height"] ?? 0
             
             // Siri lock screen window is large (usually covers bottom half or more)
-            return owner == "Siri" && height > 400
+            return height > 400
         }
     }
     
+    deinit {
+        monitoringTimer?.invalidate()
+        workspaceObservers.forEach { workspaceCenter.removeObserver($0) }
+        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
+    }
+
     /// Centralized helper to automatically fade a window based on Siri visibility.
     func autohide(_ window: NSWindow?, cancellables: inout Set<AnyCancellable>) {
         guard let window else { return }
