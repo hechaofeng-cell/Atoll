@@ -54,15 +54,23 @@ final class CPUSensorCollector {
     }
 
     func readTemperature() -> CPUTemperatureMetrics {
-        let platform = hardware.platform
-        if let value = primaryTemperatureKeyCandidates.compactMap({ SMC.shared.getValue($0, logErrors: false) }).first(where: { $0.isFinite && $0 > 0 && $0 < 110 }) {
-            return CPUTemperatureMetrics(celsius: value)
+        Self.readTemperature(primaryKeys: primaryTemperatureKeyCandidates,
+                             fallbackKeys: temperatureFallbackKeys(for: hardware.platform)) {
+            SMC.shared.getValue($0, logErrors: false)
         }
-        let list = temperatureFallbackKeys(for: platform)
+    }
+
+    static func readTemperature(primaryKeys: [String], fallbackKeys: [String], readValue: (String) -> Double?) -> CPUTemperatureMetrics {
+        // Preserve key priority but stop querying hardware as soon as a valid value is found.
+        for key in primaryKeys {
+            if let value = readValue(key), value.isFinite, value > 0, value < 110 {
+                return CPUTemperatureMetrics(celsius: value)
+            }
+        }
         var total: Double = 0
         var count: Double = 0
-        for key in list {
-            if let value = SMC.shared.getValue(key, logErrors: false), value.isFinite, value > 0, value < 110 {
+        for key in fallbackKeys {
+            if let value = readValue(key), value.isFinite, value > 0, value < 110 {
                 total += value
                 count += 1
             }

@@ -4,6 +4,33 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    func testCPUTemperatureStopsAfterFirstValidPrimarySensor() {
+        var queries: [String] = []
+        let values: [String: Double] = ["missing": .nan, "zero": 0, "hot": 110, "first": 52, "later": 61]
+        let temperature = CPUSensorCollector.readTemperature(
+            primaryKeys: ["unavailable", "missing", "zero", "hot", "first", "later"], fallbackKeys: ["fallback"]
+        ) { key in
+            queries.append(key)
+            return values[key]
+        }
+        XCTAssertEqual(temperature.celsius, 52)
+        XCTAssertEqual(queries, ["unavailable", "missing", "zero", "hot", "first"])
+    }
+
+    func testCPUTemperatureFallbackStillAveragesAllValidSensors() {
+        var queries: [String] = []
+        let values: [String: Double] = ["primary": -1, "a": 40, "b": 60, "invalid": .infinity, "limit": 110]
+        let temperature = CPUSensorCollector.readTemperature(
+            primaryKeys: ["primary"], fallbackKeys: ["a", "b", "invalid", "limit", "unavailable"]
+        ) { key in
+            queries.append(key)
+            return values[key]
+        }
+        XCTAssertEqual(temperature.celsius, 50)
+        XCTAssertEqual(queries, ["primary", "a", "b", "invalid", "limit", "unavailable"])
+        XCTAssertNil(CPUSensorCollector.readTemperature(primaryKeys: ["a"], fallbackKeys: ["b"]) { _ in nil }.celsius)
+    }
+
     func testFullscreenVerificationQueriesEachAppOnceAcrossDisplays() {
         let builtIn = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let external = CGRect(x: 1512, y: -100, width: 2560, height: 1440)
@@ -190,6 +217,8 @@ final class SystemStatsModuleTests: XCTestCase {
     func testStoppingDiscardsPendingTelemetry() async throws {
         let manager = StatsManager.shared
         manager.startMonitoring()
+        // Let the first monitoring tick enqueue its background hardware request.
+        await Task.yield()
         manager.stopMonitoring()
         try await Task.sleep(for: .seconds(1))
         XCTAssertFalse(manager.isMonitoring)
@@ -197,6 +226,8 @@ final class SystemStatsModuleTests: XCTestCase {
         XCTAssertNil(manager.hardware.battery)
         XCTAssertNil(manager.networkProcesses)
         XCTAssertNil(manager.diskProcesses)
+        XCTAssertNil(manager.cpuTemperature.celsius)
+        XCTAssertNil(manager.cpuFrequency)
     }
 
     @MainActor

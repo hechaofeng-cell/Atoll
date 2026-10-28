@@ -461,7 +461,9 @@ class StatsManager: ObservableObject {
     private let maxProcessEntries: Int = 20
     private var isProcessRefreshInFlight = false
     private let gpuCollector = GPUInfoCollector()
-    private let cpuSensorCollector = CPUSensorCollector()
+    // Initialized and accessed only on hardwareQueue, including IOReport setup.
+    // Reused across monitoring sessions; the frequency baseline holds only one sample.
+    private lazy var cpuSensorCollector = CPUSensorCollector()
     private var cancellables = Set<AnyCancellable>()
     private let minUpdateInterval: TimeInterval = 1.0
     private let maxUpdateInterval: TimeInterval = 60.0
@@ -783,10 +785,6 @@ class StatsManager: ObservableObject {
             cpuCoreUsage = coreUsage
         }
         cpuUptime = ProcessInfo.processInfo.systemUptime
-        cpuTemperature = cpuSensorCollector.readTemperature()
-        if let frequencyMetrics = cpuSensorCollector.readFrequency() {
-            cpuFrequency = frequencyMetrics
-        }
         
         // Update history arrays (sliding window)
         updateHistory(value: newCpuUsage, history: &cpuHistory)
@@ -842,18 +840,23 @@ class StatsManager: ObservableObject {
         let sensors = Defaults[.showSensorsGraph] || Defaults[.showCollapsedStats]
         let battery = Defaults[.showBatteryGraph]
         let bluetooth = Defaults[.showBluetoothGraph]
-        guard sensors || battery || bluetooth else {
-            hardware = HardwareStatsSnapshot()
-            return
-        }
+        // CPU details are sampled even when the optional hardware graphs are hidden.
+        // Share the existing in-flight gate so slow hardware reads cannot pile up.
         hardwareRefreshInFlight = true
         let generation = monitoringGeneration
         hardwareQueue.async { [weak self] in
             guard let self else { return }
+            let temperature = self.cpuSensorCollector.readTemperature()
+            let frequency = self.cpuSensorCollector.readFrequency()
             let snapshot = self.hardwareCollector.collect(sensors: sensors, battery: battery, bluetooth: bluetooth)
             DispatchQueue.main.async {
                 self.hardwareRefreshInFlight = false
+                // A stopped or restarted session must not publish an older result.
                 guard self.isMonitoring, self.monitoringGeneration == generation else { return }
+                self.cpuTemperature = temperature
+                if let frequency {
+                    self.cpuFrequency = frequency
+                }
                 var current = snapshot
                 if !Defaults[.showSensorsGraph] && !Defaults[.showCollapsedStats] { current.sensors = [] }
                 if !Defaults[.showBatteryGraph] { current.battery = nil }
