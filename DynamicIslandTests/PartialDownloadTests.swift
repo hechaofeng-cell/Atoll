@@ -24,6 +24,42 @@ import XCTest
 /// looks like from one scan to the next, so the browsers' naming conventions
 /// are what the whole feature rests on.
 final class PartialDownloadTests: XCTestCase {
+    func testDirectoryScanTracksRelevantDestinationsThroughCompletion() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for name in ["unrelated.txt", "older.zip", "archive.zip.part"] {
+            try Data([1, 2, 3]).write(to: directory.appendingPathComponent(name))
+        }
+        // Firefox creates an empty destination before it has completed.
+        let destination = directory.appendingPathComponent("archive.zip")
+        try Data().write(to: destination)
+        let initial = try XCTUnwrap(DownloadManager.scan(in: directory, knownPartialFiles: []))
+        XCTAssertEqual(initial.files, ["archive.zip.part"])
+        XCTAssertTrue(initial.stamps.isEmpty)
+        try Data([1, 2, 3]).write(to: destination)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("archive.zip.part"))
+        let finished = try XCTUnwrap(DownloadManager.scan(in: directory, knownPartialFiles: initial.files))
+        XCTAssertTrue(finished.files.isEmpty)
+        XCTAssertEqual(Set(finished.stamps.keys), ["archive.zip"])
+        XCTAssertEqual(PartialDownload.completed(among: initial.files, stamps: finished.stamps, stampsWhenStarted: initial.stamps), initial.files)
+        let idle = try XCTUnwrap(DownloadManager.scan(in: directory, knownPartialFiles: []))
+        XCTAssertTrue(idle.stamps.isEmpty, "Idle scans must not collect metadata for completed unrelated files.")
+    }
+
+    func testDirectoryScanKeepsEarlierCompletionsRelevantWhileAnotherDownloadRuns() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for name in ["first.zip", "second.zip.part", "unrelated.txt"] {
+            try Data([1]).write(to: directory.appendingPathComponent(name))
+        }
+        let reading = try XCTUnwrap(DownloadManager.scan(in: directory, knownPartialFiles: ["first.zip.part"]))
+        XCTAssertEqual(reading.files, ["second.zip.part"])
+        XCTAssertEqual(Set(reading.stamps.keys), ["first.zip"])
+        XCTAssertNil(DownloadManager.scan(in: directory.appendingPathComponent("missing"), knownPartialFiles: []))
+    }
+
     /// Every file on disk is stamped with the same arbitrary date unless a test
     /// cares about the difference, which keeps the cases about the rule.
     private let arbitrary = Date(timeIntervalSince1970: 1_000_000)

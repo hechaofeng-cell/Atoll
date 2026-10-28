@@ -93,6 +93,7 @@ class DownloadManager {
     private(set) var downloadSpeed: Double?
 
     private var speedTimer: Timer?
+    private var speedSampleInFlight = false
     private var lastSpeedSample: DownloadsSample?
     /// Changes whenever sampling starts or stops.
     ///
@@ -117,6 +118,8 @@ class DownloadManager {
     /// the next directory event. Each scan carries the session it was started
     /// for and is dropped if that is no longer the current one.
     private var monitorSession = 0
+    private var directoryScanInFlight = false
+    private var directoryScanPending = false
     private let queue = DispatchQueue(label: "com.dynamicisland.downloads.monitor", qos: .utility)
     private var completionTimer: Timer?
     private var hasPerformedInitialScan: Bool = false
@@ -187,7 +190,9 @@ class DownloadManager {
         )
         
         src.setEventHandler { [weak self] in
-            self?.scanDownloadsDirectory(session: session)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.requestDownloadsScan(session: session) }
+            }
         }
         
         src.setCancelHandler {
@@ -195,17 +200,9 @@ class DownloadManager {
         }
         
         source = src
-        // Queued before the source is resumed, and onto the same serial queue
-        // the event handler runs on, so the baseline is always the first scan
-        // to be delivered. Resuming first let a download that appeared during
-        // the baseline's own directory read be processed as a watcher event
-        // while `hasPerformedInitialScan` was still false -- which files it as
-        // pre-existing and ignored, after which the late baseline could drop
-        // it with nothing to notice it again until the next directory event.
-        // It also keeps the directory read off the main actor.
-        queue.async { [weak self] in
-            self?.scanDownloadsDirectory(session: session)
-        }
+        // Schedule the baseline before accepting events. Later events request at most
+        // one follow-up scan, using bookkeeping updated by the previous result.
+        requestDownloadsScan(session: session)
         src.resume()
     }
     
@@ -214,6 +211,7 @@ class DownloadManager {
         source = nil
         
         monitorSession &+= 1
+        directoryScanPending = false
         hasPerformedInitialScan = false
         previousInProgressFiles.removeAll()
         ignoredFiles.removeAll()
@@ -256,13 +254,14 @@ class DownloadManager {
     }
 
     private func sampleSpeed() {
-        guard let downloadsDirectory else { return }
-
+        guard !speedSampleInFlight, let downloadsDirectory else { return }
+        speedSampleInFlight = true
         let session = speedSession
         queue.async { [weak self] in
             guard let self else { return }
             let reading = Self.sample(in: downloadsDirectory, at: Date())
             Task { @MainActor in
+                self.speedSampleInFlight = false
                 self.recordSpeedSample(reading, session: session)
             }
         }
@@ -336,7 +335,7 @@ class DownloadManager {
     nonisolated static func sample(in directory: URL, at now: Date) -> DownloadsSample {
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.fileAllocatedSizeKey, .fileSizeKey]
+            includingPropertiesForKeys: nil
         ) else {
             return DownloadsSample(bytes: 0, files: [], takenAt: now)
         }
@@ -388,48 +387,45 @@ class DownloadManager {
     private static let speedSampleInterval: TimeInterval = 1
     private static let speedSmoothing: Double = 0.4
     
-    /// Explicitly outside the main actor, because the directory source calls
-    /// this from its own queue. Left isolated, the hop back was written as an
-    /// unstructured `Task`, and one created from that queue never ran -- the
-    /// listing was read and then silently dropped, so a download that appeared
-    /// after launch was never noticed at all.
-    nonisolated private func scanDownloadsDirectory(session: Int) {
-        guard let downloadsDirectory = FileManager.default
-            .urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
-        
-        let inProgressFiles: Set<String>
-        var stamps: [String: Date] = [:]
-
-        do {
-            let contents = try FileManager.default.contentsOfDirectory(
-                at: downloadsDirectory,
-                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
-            )
-
-            inProgressFiles = Set(contents
-                .map { $0.lastPathComponent }
-                .filter { PartialDownload.isInProgress($0) }
-            )
-
-            for url in contents {
-                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                guard (values?.fileSize ?? 0) > 0, let modified = values?.contentModificationDate else { continue }
-                stamps[url.lastPathComponent] = modified
-            }
-
-        } catch {
-            return
-        }
-
-        let resolvedStamps = stamps
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                guard session == self.monitorSession else { return }
-                self.processDownloadFiles(inProgressFiles, stamps: resolvedStamps)
+    private func requestDownloadsScan(session: Int) {
+        guard source != nil, session == monitorSession, let downloadsDirectory else { return }
+        guard !directoryScanInFlight else { directoryScanPending = true; return }
+        directoryScanInFlight = true
+        directoryScanPending = false
+        let knownFiles = previousInProgressFiles.union(vanishedSinceActive)
+        queue.async { [weak self] in
+            let result = Self.scan(in: downloadsDirectory, knownPartialFiles: knownFiles)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.directoryScanInFlight = false
+                    if session == self.monitorSession, let result {
+                        self.processDownloadFiles(result.files, stamps: result.stamps)
+                    }
+                    if self.directoryScanPending, self.source != nil {
+                        self.requestDownloadsScan(session: self.monitorSession)
+                    }
+                }
             }
         }
     }
-    
+
+    /// Enumerate names once, then read metadata only for relevant destinations.
+    /// Previously vanished downloads remain relevant until the activity is resolved.
+    nonisolated static func scan(in directory: URL, knownPartialFiles: Set<String>) -> (files: Set<String>, stamps: [String: Date])? {
+        guard let contents = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return nil }
+        let files = Set(contents.map { $0.lastPathComponent }.filter { PartialDownload.isInProgress($0) })
+        let targets = Set(files.union(knownPartialFiles).map { PartialDownload.destination(of: $0) })
+        var stamps: [String: Date] = [:]
+        for name in targets {
+            let url = directory.appendingPathComponent(name)
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            guard (values?.fileSize ?? 0) > 0, let modified = values?.contentModificationDate else { continue }
+            stamps[name] = modified
+        }
+        return (files, stamps)
+    }
+
     private func processDownloadFiles(_ inProgressFiles: Set<String>, stamps: [String: Date]) {
 
         if !hasPerformedInitialScan {
