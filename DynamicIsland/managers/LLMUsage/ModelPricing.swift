@@ -44,6 +44,12 @@ struct ModelPricing {
         guard let rates = ModelPricingManager.shared.getPricing(for: model) else {
             return nil
         }
+        return cost(rates: rates, inputTokens: inputTokens, outputTokens: outputTokens,
+                    cacheReadTokens: cacheReadTokens, cacheWriteTokens: cacheWriteTokens)
+    }
+
+    static func cost(rates: ResolvedModelRates, inputTokens: Int, outputTokens: Int,
+                     cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0) -> Double {
         let cacheRead = rates.cacheRead ?? rates.prompt
         let cacheWrite = rates.cacheWrite ?? rates.prompt
         return (Double(inputTokens) * rates.prompt)

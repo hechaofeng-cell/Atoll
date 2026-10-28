@@ -21,6 +21,45 @@ import XCTest
 
 final class JSONLUsageParserTests: XCTestCase {
 
+    func testPricingIsResolvedOncePerModelAcrossFilesIncludingUnknownModels() throws {
+        let now = Date()
+        let timestamp = ISO8601DateFormatter().string(from: now)
+        func record(_ id: String, _ model: String) -> String {
+            "{\"timestamp\":\"\(timestamp)\",\"message\":{\"id\":\"\(id)\",\"model\":\"\(model)\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":5}}}"
+        }
+        let first = try makeTempFile(content: [record("a", "known"), record("b", "unknown")].joined(separator: "\n"))
+        let second = try makeTempFile(content: [record("c", "known"), record("d", "unknown"), record("a", "known")].joined(separator: "\n"))
+        defer { try? FileManager.default.removeItem(at: first); try? FileManager.default.removeItem(at: second) }
+        var lookups: [String: Int] = [:]
+        let snapshot = JSONLUsageParser.aggregate(files: [first, second], now: now) { model in
+            lookups[model, default: 0] += 1
+            return model == "known" ? ResolvedModelRates(prompt: 0.001, completion: 0.002, cacheRead: 0.0001, cacheWrite: 0.0002) : nil
+        }
+        XCTAssertEqual(lookups, ["known": 1, "unknown": 1])
+        XCTAssertEqual(snapshot.week.inputTokens, 500)
+        XCTAssertEqual(snapshot.week.outputTokens, 40)
+        XCTAssertEqual(snapshot.week.costUSD, 0.246, accuracy: 0.0000001)
+        XCTAssertTrue(snapshot.week.hasUnpricedModel)
+        XCTAssertEqual(snapshot.models.count, 2)
+    }
+
+    func testPricingCacheDoesNotOutliveOneAggregation() throws {
+        let now = Date()
+        let timestamp = ISO8601DateFormatter().string(from: now)
+        let file = try makeTempFile(content: "{\"timestamp\":\"\(timestamp)\",\"message\":{\"id\":\"a\",\"model\":\"new-model\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}}")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var lookups = 0
+        let unknown = JSONLUsageParser.aggregate(files: [file], now: now) { _ in lookups += 1; return nil }
+        let priced = JSONLUsageParser.aggregate(files: [file], now: now) { _ in
+            lookups += 1
+            return ResolvedModelRates(prompt: 0.001, completion: 0.002, cacheRead: nil, cacheWrite: nil)
+        }
+        XCTAssertEqual(lookups, 2)
+        XCTAssertTrue(unknown.week.hasUnpricedModel)
+        XCTAssertFalse(priced.week.hasUnpricedModel)
+        XCTAssertEqual(priced.week.costUSD, 0.12, accuracy: 0.0000001)
+    }
+
     private func makeTempFile(content: String) throws -> URL {
         let tempDir = FileManager.default.temporaryDirectory
         let file = tempDir.appendingPathComponent("test_\(UUID().uuidString).jsonl")

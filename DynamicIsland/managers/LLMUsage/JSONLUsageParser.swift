@@ -28,6 +28,11 @@ struct UsageRecord {
 }
 
 struct JSONLUsageParser {
+    private enum CachedPricing {
+        case known(ResolvedModelRates)
+        case unknown
+    }
+
     private static let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -136,7 +141,8 @@ struct JSONLUsageParser {
         now: Date,
         seen: inout Set<String>,
         perModel: inout [String: UsageTotals],
-        snapshot: inout UsageSnapshot
+        snapshot: inout UsageSnapshot,
+        price: (UsageRecord) -> Double?
     ) {
         let cal = Calendar.current
         guard let handle = try? FileHandle(forReadingFrom: file) else { return }
@@ -153,8 +159,7 @@ struct JSONLUsageParser {
                 if seen.contains(key) { return }
                 seen.insert(key)
             }
-            let cost = ModelPricing.cost(model: rec.model, inputTokens: rec.uncachedInputTokens, outputTokens: rec.outputTokens,
-                                         cacheReadTokens: rec.cacheReadTokens, cacheWriteTokens: rec.cacheWriteTokens)
+            let cost = price(rec)
             func add(_ t: inout UsageTotals) {
                 t.inputTokens += rec.inputTokens
                 t.outputTokens += rec.outputTokens
@@ -216,9 +221,28 @@ struct JSONLUsageParser {
     }
 
     static func aggregate(files: [URL], now: Date) -> UsageSnapshot {
+        aggregate(files: files, now: now) { ModelPricingManager.shared.getPricing(for: $0) }
+    }
+
+    static func aggregate(files: [URL], now: Date,
+                          resolvePricing: (String) -> ResolvedModelRates?) -> UsageSnapshot {
         var snapshot = UsageSnapshot()
         var perModel: [String: UsageTotals] = [:]
         var seen = Set<String>()
+        // Cache only for this aggregation. Cache misses too, and resolve fresh prices next time.
+        var prices: [String: CachedPricing] = [:]
+        func price(_ record: UsageRecord) -> Double? {
+            let cached: CachedPricing
+            if let existing = prices[record.model] {
+                cached = existing
+            } else {
+                cached = resolvePricing(record.model).map { .known($0) } ?? .unknown
+                prices[record.model] = cached
+            }
+            guard case .known(let rates) = cached else { return nil }
+            return ModelPricing.cost(rates: rates, inputTokens: record.uncachedInputTokens, outputTokens: record.outputTokens,
+                                     cacheReadTokens: record.cacheReadTokens, cacheWriteTokens: record.cacheWriteTokens)
+        }
         let sessionStart = now.addingTimeInterval(-5 * 3600)
         let weekStart = now.addingTimeInterval(-7 * 86400)
 
@@ -230,7 +254,8 @@ struct JSONLUsageParser {
                 now: now,
                 seen: &seen,
                 perModel: &perModel,
-                snapshot: &snapshot
+                snapshot: &snapshot,
+                price: price
             )
         }
         snapshot.models = perModel
