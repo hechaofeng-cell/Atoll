@@ -153,6 +153,7 @@ final class CodexUsageStore: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var lastError: String?
     private var remoteDays: [String: [Date: DayUsage]] = [:]
+    private let localFileCache = CodexUsageFileCache()
     private var lastRefresh = Date.distantPast
     nonisolated static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
@@ -169,8 +170,9 @@ final class CodexUsageStore: ObservableObject {
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
         let hosts = Defaults[.codexRemoteHosts].split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let cachedRemote = remoteDays.filter { hosts.contains($0.key) }
+        let localFileCache = localFileCache
         Task.detached(priority: .userInitiated) { [weak self] in
-            let local = CodexUsageScanner.scanLocal(root: root)
+            let local = CodexUsageScanner.scanLocal(root: root, cache: localFileCache)
             var snapshots = cachedRemote
             var failures: [String] = []
             for host in hosts {
@@ -219,32 +221,103 @@ final class CodexUsageStore: ObservableObject {
     }
 }
 
+/// Stores summaries, never raw logs. Access is serialized across complete scans.
+/// Entries disappear with their files; admission is capped to bound memory.
+final class CodexUsageFileCache: @unchecked Sendable {
+    fileprivate struct Stamp: Equatable {
+        let size: Int?
+        let modified: Date?
+        let changed: Date?
+        let identity: NSObject?
+
+        init(_ values: URLResourceValues) {
+            size = values.fileSize
+            modified = values.contentModificationDate
+            changed = values.attributeModificationDate
+            identity = values.fileResourceIdentifier as? NSObject
+        }
+    }
+    fileprivate struct Entry {
+        let stamp: Stamp
+        let days: [Date: DayUsage]
+        let quota: CodexLogQuota?
+    }
+    fileprivate let lock = NSLock()
+    fileprivate var entries: [String: Entry] = [:]
+    fileprivate let capacity: Int
+
+    init(capacity: Int = 4096) { self.capacity = max(0, capacity) }
+}
+
 enum CodexUsageScanner {
     static func scanLocal(root: URL) -> (days: [Date: DayUsage], quota: CodexLogQuota?) {
+        scanLocal(root: root, cache: nil)
+    }
+
+    static func scanLocal(
+        root: URL, cache: CodexUsageFileCache?,
+        readFile: (URL) -> (days: [Date: DayUsage], quota: CodexLogQuota?, complete: Bool)? = readLocalFile
+    ) -> (days: [Date: DayUsage], quota: CodexLogQuota?) {
+        cache?.lock.lock()
+        defer { cache?.lock.unlock() }
         var result: [Date: DayUsage] = [:]
         var quota: CodexLogQuota?
-        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return (result, quota) }
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey, .fileResourceIdentifierKey]
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: cache == nil ? nil : Array(keys), options: [.skipsHiddenFiles]) else {
+            cache?.entries.removeAll()
+            return (result, quota)
+        }
+        var existingPaths: Set<String> = []
         for case let url as URL in files where url.pathExtension == "jsonl" {
-            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
-            var reader = CodexDailyUsageAccumulator(calendar: CodexUsageStore.calendar)
-            var buffer = Data()
-            while let chunk = try? handle.read(upToCount: 65_536), !chunk.isEmpty {
+            let path = url.path
+            existingPaths.insert(path)
+            let stamp = cache == nil ? nil : (try? url.resourceValues(forKeys: keys)).map(CodexUsageFileCache.Stamp.init)
+            let days: [Date: DayUsage]
+            let fileQuota: CodexLogQuota?
+            if let stamp, let entry = cache?.entries[path], entry.stamp == stamp {
+                days = entry.days
+                fileQuota = entry.quota
+            } else {
+                cache?.entries.removeValue(forKey: path)
+                guard let snapshot = readFile(url) else { continue }
+                days = snapshot.days
+                fileQuota = snapshot.quota
+                // A log may be appended while being read. Recheck a fresh URL so
+                // a partial/changed read is never treated as an unchanged file.
+                if let cache, let stamp, stamp.size != nil, stamp.modified != nil,
+                   snapshot.complete, cache.entries.count < cache.capacity {
+                    let fresh = (try? URL(fileURLWithPath: path).resourceValues(forKeys: keys)).map(CodexUsageFileCache.Stamp.init)
+                    if stamp == fresh { cache.entries[path] = .init(stamp: stamp, days: days, quota: fileQuota) }
+                }
+            }
+            for (day, usage) in days {
+                var total = result[day] ?? DayUsage(date: day)
+                total.merge(usage)
+                result[day] = total
+            }
+            if let current = fileQuota, current.timestamp > (quota?.timestamp ?? .distantPast) { quota = current }
+        }
+        if let cache { cache.entries = cache.entries.filter { existingPaths.contains($0.key) } }
+        return (result, quota)
+    }
+
+    static func readLocalFile(_ url: URL) -> (days: [Date: DayUsage], quota: CodexLogQuota?, complete: Bool)? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var reader = CodexDailyUsageAccumulator(calendar: CodexUsageStore.calendar)
+        var buffer = Data()
+        var complete = true
+        do {
+            while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
                 buffer.append(chunk)
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     if let line = String(data: buffer[..<newline], encoding: .utf8) { reader.consume(line) }
                     buffer.removeSubrange(...newline)
                 }
             }
-            if let line = String(data: buffer, encoding: .utf8), !line.isEmpty { reader.consume(line) }
-            try? handle.close()
-            for (day, usage) in reader.days {
-                var total = result[day] ?? DayUsage(date: day)
-                total.merge(usage)
-                result[day] = total
-            }
-            if let current = reader.quota, current.timestamp > (quota?.timestamp ?? .distantPast) { quota = current }
-        }
-        return (result, quota)
+        } catch { complete = false }
+        if let line = String(data: buffer, encoding: .utf8), !line.isEmpty { reader.consume(line) }
+        return (reader.days, reader.quota, complete)
     }
 
     static func scanRemote(host: String) -> [Date: DayUsage]? {
