@@ -4,6 +4,37 @@ import XCTest
 @testable import Atoll
 
 final class SystemStatsModuleTests: XCTestCase {
+    func testBrightnessReadUsesCurrentDisplayWithoutExtraQueries() {
+        var displays: [CGDirectDisplayID] = []
+        let reading = SystemBrightnessController.readBrightnessViaDisplayServices(displayID: 7, read: { display in
+            displays.append(display)
+            return (0, 0.75)
+        }, mainDisplay: {
+            XCTFail("A successful read must not refresh or query another display.")
+            return 9
+        })
+        XCTAssertEqual(displays, [7])
+        XCTAssertEqual(reading.value, 0.75)
+        XCTAssertEqual(reading.displayID, 7)
+    }
+
+    func testBrightnessReadRetriesChangedDisplayAndKeepsUnavailableFallback() {
+        var displays: [CGDirectDisplayID] = []
+        let reading = SystemBrightnessController.readBrightnessViaDisplayServices(displayID: 7, read: { display in
+            displays.append(display)
+            return display == 7 ? (-1, 0) : (0, 0.5)
+        }, mainDisplay: { 9 })
+        XCTAssertEqual(displays, [7, 9])
+        XCTAssertEqual(reading.value, 0.5)
+        XCTAssertEqual(reading.displayID, 9)
+        let unavailable = SystemBrightnessController.readBrightnessViaDisplayServices(displayID: 7, read: { _ in nil }, mainDisplay: {
+            XCTFail("An unavailable API should proceed directly to the existing IODisplay fallback.")
+            return 9
+        })
+        XCTAssertNil(unavailable.value)
+        XCTAssertEqual(unavailable.displayID, 7)
+    }
+
     func testBluetoothAudioClassAvoidsRedundantServiceQueries() {
         XCTAssertTrue(BluetoothAudioManager.isAudioDevice(deviceClass: 0x0400) { _ in
             XCTFail("The Audio/Video device class already establishes that this is audio.")

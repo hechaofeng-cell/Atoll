@@ -662,6 +662,10 @@ final class SystemBrightnessController {
     private var pendingAdjustTarget: Float?
     private let coreBrightnessClient = CoreBrightnessDisplayClient.shared
     private var pollTimer: Timer?
+    private let brightnessReadQueue = DispatchQueue(label: "com.atoll.brightness.read", qos: .utility)
+    private var brightnessReadInFlight = false
+    private var brightnessReadGeneration = UUID()
+    private var brightnessReadRevision: UInt64 = 0
     private let pollInterval: TimeInterval = 0.15
     private let pollChangeThreshold: Float = 0.005
 
@@ -704,6 +708,7 @@ final class SystemBrightnessController {
         brightnessAnimationTimer = nil
         pollTimer?.invalidate()
         pollTimer = nil
+        brightnessReadGeneration = UUID()
         userInitiatedResetTimer?.invalidate()
         userInitiatedResetTimer = nil
         userInitiatedBrightnessChange = false
@@ -741,6 +746,7 @@ final class SystemBrightnessController {
     /// Marks the current brightness change as user-initiated (key press).
     /// Automatically resets after `userInitiatedWindow` seconds.
     private func markUserInitiated() {
+        brightnessReadRevision &+= 1
         userInitiatedBrightnessChange = true
         userInitiatedResetTimer?.invalidate()
         userInitiatedResetTimer = Timer.scheduledTimer(withTimeInterval: userInitiatedWindow, repeats: false) { [weak self] _ in
@@ -755,14 +761,15 @@ final class SystemBrightnessController {
         if let level = getBrightnessViaDisplayServices() {
             return level
         }
+        return Self.readBrightnessViaIODisplay()
+    }
+
+    private static func readBrightnessViaIODisplay() -> Float {
         guard let service = displayService() else { return 0.5 }
+        defer { IOObjectRelease(service) }
         var brightness: Float = 0
         let result = IODisplayGetFloatParameter(service, 0, kIODisplayBrightnessKey as CFString, &brightness)
-        IOObjectRelease(service)
-        if result != kIOReturnSuccess {
-            return 0.5
-        }
-        return brightness
+        return result == kIOReturnSuccess ? brightness : 0.5
     }
 
     private func notifyCurrentBrightness() {
@@ -843,7 +850,7 @@ final class SystemBrightnessController {
         if setBrightnessViaDisplayServices(clamped) {
             return
         }
-        guard let service = displayService() else { return }
+        guard let service = Self.displayService() else { return }
         let status = IODisplaySetFloatParameter(service, 0, kIODisplayBrightnessKey as CFString, clamped)
         IOObjectRelease(service)
         if status != kIOReturnSuccess {
@@ -880,14 +887,14 @@ final class SystemBrightnessController {
         return 1 - pow(1 - clamped, 3)
     }
 
-    private func displayService() -> io_service_t? {
+    private static func displayService() -> io_service_t? {
         var iterator = io_iterator_t()
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IODisplayConnect"), &iterator) == KERN_SUCCESS else {
             return nil
         }
         let service = IOIteratorNext(iterator)
         IOObjectRelease(iterator)
-        return service
+        return service == 0 ? nil : service
     }
 
     private func setBrightnessViaDisplayServices(_ value: Float) -> Bool {
@@ -911,22 +918,21 @@ final class SystemBrightnessController {
     }
 
     private func getBrightnessViaDisplayServices() -> Float? {
-        guard let result = DisplayServicesDynamic.shared.getBrightness(displayID: displayID) else {
-            return nil
-        }
-        if result.status == kIOReturnSuccess {
-            return result.value
-        }
-        displayID = CGMainDisplayID()
-        guard let retry = DisplayServicesDynamic.shared.getBrightness(displayID: displayID) else {
-            NSLog("⚠️ DisplayServicesGetBrightness unavailable after display refresh")
-            return nil
-        }
-        if retry.status == kIOReturnSuccess {
-            return retry.value
-        }
-        NSLog("⚠️ DisplayServicesGetBrightness failed: \(retry.status)")
-        return nil
+        let reading = Self.readBrightnessViaDisplayServices(displayID: displayID)
+        displayID = reading.displayID
+        return reading.value
+    }
+
+    static func readBrightnessViaDisplayServices(
+        displayID: CGDirectDisplayID,
+        read: (CGDirectDisplayID) -> (status: Int32, value: Float)? = { DisplayServicesDynamic.shared.getBrightness(displayID: $0) },
+        mainDisplay: () -> CGDirectDisplayID = { CGMainDisplayID() }
+    ) -> (value: Float?, displayID: CGDirectDisplayID) {
+        guard let result = read(displayID) else { return (nil, displayID) }
+        if result.status == kIOReturnSuccess { return (result.value, displayID) }
+        let refreshedDisplay = mainDisplay()
+        guard let retry = read(refreshedDisplay) else { return (nil, refreshedDisplay) }
+        return (retry.status == kIOReturnSuccess ? retry.value : nil, refreshedDisplay)
     }
 
     private func registerExternalNotifications() {
@@ -943,9 +949,10 @@ final class SystemBrightnessController {
                 // Always keep our baseline in sync with the actual system brightness
                 // so that subsequent key-press deltas are accurate, but only fire the
                 // HUD callback when the change was user-initiated (key press).
+                self.brightnessReadRevision &+= 1
                 let system = self.currentBrightness
                 if self.userInitiatedBrightnessChange {
-                    self.notifyCurrentBrightness()
+                    self.emitBrightnessChange(value: system)
                 } else {
                     // Silently absorb auto-brightness change — update baseline only.
                     self.lastEmittedBrightness = max(0, min(1, system))
@@ -957,26 +964,42 @@ final class SystemBrightnessController {
 
     private func startPolling() {
         guard pollTimer == nil else { return }
+        brightnessReadGeneration = UUID()
         NSLog("ℹ️ SystemBrightnessController: Starting polling-driven brightness detection as fallback (interval: %.2fs)", pollInterval)
         pollTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            // Skip polling while an animation is actively running — the
-            // animation timer already handles emission during key presses.
-            guard self.brightnessAnimationTimer == nil else { return }
-            let system = self.currentBrightness
-            guard abs(system - self.lastEmittedBrightness) > self.pollChangeThreshold else { return }
+            DispatchQueue.main.async { self?.pollBrightness() }
+        }
+    }
 
+    @MainActor
+    private func pollBrightness() {
+        guard pollTimer != nil, !brightnessReadInFlight, brightnessAnimationTimer == nil else { return }
+        brightnessReadInFlight = true
+        let generation = brightnessReadGeneration
+        let revision = brightnessReadRevision
+        let display = displayID
+        let publish: @MainActor @Sendable (Float, CGDirectDisplayID) -> Void = { [weak self] system, display in
+            guard let self else { return }
+            self.brightnessReadInFlight = false
+            guard self.pollTimer != nil, self.brightnessReadGeneration == generation,
+                  self.brightnessReadRevision == revision, self.brightnessAnimationTimer == nil else { return }
+            self.displayID = display
+            guard abs(system - self.lastEmittedBrightness) > self.pollChangeThreshold else { return }
             if self.userInitiatedBrightnessChange {
-                // User recently pressed a brightness key — show the HUD.
                 if !self.didLogPollingFallback {
                     NSLog("ℹ️ SystemBrightnessController: Brightness change detected via polling fallback (value: %.3f)", system)
                     self.didLogPollingFallback = true
                 }
                 self.emitBrightnessChange(value: system)
             } else {
-                // Auto-brightness or external change — absorb silently.
                 self.lastEmittedBrightness = max(0, min(1, system))
             }
+        }
+        brightnessReadQueue.async {
+            // Polling is used only when the CoreBrightness notification client is unavailable.
+            let reading = Self.readBrightnessViaDisplayServices(displayID: display)
+            let value = reading.value ?? Self.readBrightnessViaIODisplay()
+            DispatchQueue.main.async { publish(value, reading.displayID) }
         }
     }
 
