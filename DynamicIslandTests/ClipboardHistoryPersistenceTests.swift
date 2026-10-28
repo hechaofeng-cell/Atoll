@@ -329,9 +329,10 @@ final class ClipboardHistoryPersistenceTests: XCTestCase {
     }
 
     func testLaunchPurgeLeavesStoredHistoryAloneWhenEnabled() {
+        // Enabling persistence legitimately saves the live history. Seed the fixture afterwards.
+        Defaults[.persistClipboardHistory] = true
         let stored = Data("[]".utf8)
         UserDefaults.standard.set(stored, forKey: historyKey)
-        Defaults[.persistClipboardHistory] = true
 
         ClipboardManager.purgeStoredHistoryIfPersistenceDisabled()
 
