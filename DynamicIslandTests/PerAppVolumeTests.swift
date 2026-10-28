@@ -17,6 +17,8 @@
  */
 
 import CoreAudio
+import Combine
+import Defaults
 import XCTest
 @testable import Atoll
 
@@ -24,6 +26,58 @@ import XCTest
 /// CoreAudio: which apps get a tap, what gain that tap runs at, how helper
 /// processes are folded into the app the user recognises, and the row order.
 final class PerAppVolumeTests: XCTestCase {
+
+    func testAudioSnapshotGroupsHelpersAndExcludesOurOwnOutput() {
+        let snapshot = PerAppVolumeManager.AudioSnapshot(processes: [
+            .init(id: 3, bundleIdentifier: "com.player.helper", isPlaying: true),
+            .init(id: 1, bundleIdentifier: "com.player", isPlaying: false),
+            .init(id: 9, bundleIdentifier: "com.atoll", isPlaying: true)
+        ], outputDeviceUID: nil)
+        let apps = PerAppVolumeManager.audioApps(snapshot: snapshot, runningIdentifiers: ["com.player", "com.atoll"],
+                                                 names: ["com.player": "Player"], ownIdentifier: "com.atoll")
+        XCTAssertEqual(apps, [AudioApp(bundleIdentifier: "com.player", name: "Player", isPlaying: true, processObjectIDs: [1, 3])])
+    }
+
+    @MainActor
+    func testAudioRefreshRunsOffMainAndCoalescesRepeatedRequests() async {
+        let originalEnabled = Defaults[.enablePerAppVolume]
+        Defaults[.enablePerAppVolume] = true
+        defer { Defaults[.enablePerAppVolume] = originalEnabled }
+        let firstStarted = expectation(description: "First query started")
+        let latestApplied = expectation(description: "Latest snapshot applied")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let lock = NSLock()
+        var reads = 0
+        let manager = PerAppVolumeManager(readAudioSnapshot: {
+            XCTAssertFalse(Thread.isMainThread)
+            lock.lock()
+            reads += 1
+            let read = reads
+            lock.unlock()
+            if read == 1 {
+                firstStarted.fulfill()
+                _ = release.wait(timeout: .now() + 3)
+            }
+            return .init(processes: [.init(id: UInt32(read), bundleIdentifier: "test.snapshot.\(read)", isPlaying: true)], outputDeviceUID: nil)
+        })
+        let subscription = manager.$apps.dropFirst().sink { apps in
+            if apps.first?.bundleIdentifier == "test.snapshot.2" { latestApplied.fulfill() }
+        }
+        defer { subscription.cancel() }
+        manager.refreshApps()
+        await fulfillment(of: [firstStarted], timeout: 3)
+        manager.refreshApps()
+        manager.refreshApps()
+        manager.refreshApps()
+        release.signal()
+        await fulfillment(of: [latestApplied], timeout: 3)
+        lock.lock()
+        let totalReads = reads
+        lock.unlock()
+        XCTAssertEqual(totalReads, 2)
+        XCTAssertEqual(manager.apps.first?.bundleIdentifier, "test.snapshot.2")
+    }
 
     // MARK: - needsTap
 

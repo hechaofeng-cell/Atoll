@@ -27,7 +27,7 @@ import os.log
 private let perAppVolumeLog = OSLog(subsystem: "com.atoll.dynamicisland", category: "PerAppVolume")
 
 /// One app that CoreAudio knows how to play audio for.
-struct AudioApp: Identifiable, Equatable {
+struct AudioApp: Identifiable, Equatable, Sendable {
     let bundleIdentifier: String
     let name: String
     let isPlaying: Bool
@@ -67,18 +67,40 @@ final class PerAppVolumeManager: ObservableObject {
     private var pollInterval: TimeInterval?
     private var trackers = 0
     private var featureCancellable: AnyCancellable?
+    private let refreshQueue = DispatchQueue(label: "com.atoll.per-app-volume.refresh", qos: .utility)
+    private var isRefreshInFlight = false
+    private var refreshRequested = false
+    private var refreshGeneration = 0
+    private var hasOutputDeviceSnapshot = false
+    private var outputDeviceUID: String?
+    private let readAudioSnapshot: () -> AudioSnapshot
 
-    private init() {
+    struct AudioSnapshot: Sendable {
+        struct Process: Sendable {
+            let id: AudioObjectID
+            let bundleIdentifier: String
+            let isPlaying: Bool
+        }
+        let processes: [Process]
+        let outputDeviceUID: String?
+    }
+
+    init(readAudioSnapshot: @escaping () -> AudioSnapshot = PerAppVolumeManager.collectAudioSnapshot) {
+        self.readAudioSnapshot = readAudioSnapshot
         featureCancellable = Defaults.publisher(.enablePerAppVolume, options: [])
             .sink { [weak self] change in
                 Task { @MainActor in
                     guard let self else { return }
+                    self.refreshGeneration &+= 1
+                    self.hasOutputDeviceSnapshot = false
                     if change.newValue {
-                        self.syncTaps()
+                        self.refreshApps()
                     } else {
+                        self.refreshRequested = false
                         // Leaving taps up with the feature switched off would
                         // keep apps muted with no UI left to unmute them.
                         self.tearDownAllTaps()
+                        self.rescheduleReconciliation()
                     }
                 }
             }
@@ -166,6 +188,10 @@ final class PerAppVolumeManager: ObservableObject {
         guard trackers == 0 else { return }
 
         removeListeners()
+        if taps.isEmpty {
+            refreshGeneration &+= 1
+            refreshRequested = false
+        }
         // Taps outlive tracking on purpose: a level the user set should keep
         // applying after the popover closes. Reconciliation therefore has to
         // outlive it too. A tap is bound to the process object IDs it was
@@ -181,7 +207,8 @@ final class PerAppVolumeManager: ObservableObject {
     private func rescheduleReconciliation() {
         // A visible list should feel live; keeping existing taps bound to
         // their apps does not need anything like that rate.
-        let interval: TimeInterval? = trackers > 0 ? 1.5 : (taps.isEmpty ? nil : 5)
+        let interval: TimeInterval? = Defaults[.enablePerAppVolume]
+            ? (trackers > 0 ? 1.5 : (taps.isEmpty ? nil : 5)) : nil
         // Called from `syncTaps`, so on every refresh -- leave a timer that is
         // already running at the right rate alone rather than restarting it.
         guard interval != pollInterval else { return }
@@ -203,7 +230,12 @@ final class PerAppVolumeManager: ObservableObject {
             if !apps.isEmpty { apps = [] }
             return
         }
-
+        guard !isRefreshInFlight else {
+            refreshRequested = true
+            return
+        }
+        isRefreshInFlight = true
+        let generation = refreshGeneration
         let runningApplications = NSWorkspace.shared.runningApplications
         let runningIdentifiers = Set(runningApplications.compactMap(\.bundleIdentifier))
         var nameByIdentifier: [String: String] = [:]
@@ -212,38 +244,54 @@ final class PerAppVolumeManager: ObservableObject {
                 nameByIdentifier[identifier] = name
             }
         }
-
-        var processesByIdentifier: [String: [AudioObjectID]] = [:]
-        var playingIdentifiers: Set<String> = []
-
-        for processObject in AudioProcessQuery.processObjectIDs() {
-            guard let rawIdentifier = AudioProcessQuery.bundleIdentifier(for: processObject) else { continue }
-
-            let identifier = Self.canonicalBundleIdentifier(rawIdentifier, among: runningIdentifiers)
-            // Atoll's own output would mean tapping ourselves.
-            guard identifier != Bundle.main.bundleIdentifier else { continue }
-
-            processesByIdentifier[identifier, default: []].append(processObject)
-            if AudioProcessQuery.isRunningOutput(processObject) {
-                playingIdentifiers.insert(identifier)
+        let names = nameByIdentifier
+        let ownIdentifier = Bundle.main.bundleIdentifier
+        let read = readAudioSnapshot
+        refreshQueue.async { [weak self] in
+            let snapshot = read()
+            let refreshed = Self.audioApps(snapshot: snapshot, runningIdentifiers: runningIdentifiers,
+                                           names: names, ownIdentifier: ownIdentifier)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshInFlight = false
+                if generation == self.refreshGeneration, Defaults[.enablePerAppVolume] {
+                    let sorted = Self.sorted(refreshed, adjusted: { self.hasAdjustment(for: $0) })
+                    if sorted != self.apps { self.apps = sorted }
+                    self.hasOutputDeviceSnapshot = true
+                    self.outputDeviceUID = snapshot.outputDeviceUID
+                    self.syncTaps()
+                }
+                if self.refreshRequested {
+                    self.refreshRequested = false
+                    self.refreshApps()
+                }
             }
         }
+    }
 
-        let refreshed = processesByIdentifier.map { identifier, processObjects in
-            AudioApp(
-                bundleIdentifier: identifier,
-                name: nameByIdentifier[identifier] ?? Self.fallbackName(for: identifier),
-                isPlaying: playingIdentifiers.contains(identifier),
-                processObjectIDs: processObjects.sorted()
-            )
+    nonisolated static func collectAudioSnapshot() -> AudioSnapshot {
+        let processes = AudioProcessQuery.processObjectIDs().compactMap { process -> AudioSnapshot.Process? in
+            guard let identifier = AudioProcessQuery.bundleIdentifier(for: process) else { return nil }
+            return .init(id: process, bundleIdentifier: identifier, isPlaying: AudioProcessQuery.isRunningOutput(process))
         }
+        let uid = AudioProcessQuery.defaultOutputDeviceID().flatMap { AudioProcessQuery.deviceUID($0) }
+        return .init(processes: processes, outputDeviceUID: uid)
+    }
 
-        let sorted = Self.sorted(refreshed, adjusted: { [weak self] in self?.hasAdjustment(for: $0) ?? false })
-        if sorted != apps {
-            apps = sorted
+    nonisolated static func audioApps(snapshot: AudioSnapshot, runningIdentifiers: Set<String>,
+                                     names: [String: String], ownIdentifier: String?) -> [AudioApp] {
+        var processesByIdentifier: [String: [AudioObjectID]] = [:]
+        var playingIdentifiers: Set<String> = []
+        for process in snapshot.processes {
+            let identifier = canonicalBundleIdentifier(process.bundleIdentifier, among: runningIdentifiers)
+            guard identifier != ownIdentifier else { continue }
+            processesByIdentifier[identifier, default: []].append(process.id)
+            if process.isPlaying { playingIdentifiers.insert(identifier) }
         }
-
-        syncTaps()
+        return processesByIdentifier.map { identifier, processes in
+            AudioApp(bundleIdentifier: identifier, name: names[identifier] ?? fallbackName(for: identifier),
+                     isPlaying: playingIdentifiers.contains(identifier), processObjectIDs: processes.sorted())
+        }
     }
 
     // MARK: - Taps
@@ -266,8 +314,11 @@ final class PerAppVolumeManager: ObservableObject {
             return
         }
 
-        guard let deviceID = AudioProcessQuery.defaultOutputDeviceID(),
-              let deviceUID = AudioProcessQuery.deviceUID(deviceID) else {
+        guard hasOutputDeviceSnapshot else {
+            if !isRefreshInFlight { refreshApps() }
+            return
+        }
+        guard let deviceUID = outputDeviceUID else {
             tearDownAllTaps()
             return
         }
@@ -355,8 +406,11 @@ final class PerAppVolumeManager: ObservableObject {
             Task { @MainActor in
                 // Every aggregate is built around a specific output device, so
                 // switching output has to rebuild them all.
-                self?.tearDownAllTaps()
-                self?.syncTaps()
+                guard let self else { return }
+                self.refreshGeneration &+= 1
+                self.hasOutputDeviceSnapshot = false
+                self.tearDownAllTaps()
+                self.refreshApps()
             }
         }
         if AudioObjectAddPropertyListenerBlock(systemObject, &defaultDeviceAddress, .main, defaultDeviceBlock) == noErr {
