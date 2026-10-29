@@ -72,9 +72,7 @@ final class PerAppVolumeTests: XCTestCase {
         manager.refreshApps()
         release.signal()
         await fulfillment(of: [latestApplied], timeout: 3)
-        lock.lock()
-        let totalReads = reads
-        lock.unlock()
+        let totalReads = lock.withLock { reads }
         XCTAssertEqual(totalReads, 2)
         XCTAssertEqual(manager.apps.first?.bundleIdentifier, "test.snapshot.2")
     }

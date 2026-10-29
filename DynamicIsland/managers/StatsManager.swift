@@ -496,6 +496,12 @@ class StatsManager: ObservableObject {
     private let tabSwitchStopDelay: TimeInterval = 0.1
     
     // MARK: - Initialization
+#if DEBUG
+    /// Lifecycle tests need their own instance: the running test host's notch
+    /// legitimately starts and stops the shared monitor independently.
+    static func makeForTesting() -> StatsManager { StatsManager() }
+#endif
+
     private init() {
         // Initialize with empty history
         cpuHistory = []

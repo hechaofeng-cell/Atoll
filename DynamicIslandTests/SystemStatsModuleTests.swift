@@ -86,7 +86,7 @@ final class SystemStatsModuleTests: XCTestCase {
 
     @MainActor
     func testBackgroundSystemReadingsPreserveTransferRatesAndRestartBaselines() {
-        let manager = StatsManager.shared
+        let manager = StatsManager.makeForTesting()
         manager.stopMonitoring()
         manager.startMonitoring()
         defer { manager.stopMonitoring() }
@@ -116,7 +116,7 @@ final class SystemStatsModuleTests: XCTestCase {
 
     @MainActor
     func testSystemStatsWorkerDoesNotAccumulateOrPublishAnOldSession() async throws {
-        let manager = StatsManager.shared
+        let manager = StatsManager.makeForTesting()
         manager.stopMonitoring()
         let releaseRead = DispatchSemaphore(value: 0)
         defer { releaseRead.signal(); manager.stopMonitoring() }
@@ -206,7 +206,7 @@ final class SystemStatsModuleTests: XCTestCase {
         arguments["showCollapsedStats"] = false
         arguments["statsUpdateInterval"] = 60.0
         defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-        let manager = StatsManager.shared
+        let manager = StatsManager.makeForTesting()
         manager.stopMonitoring()
         let releaseRead = DispatchSemaphore(value: 0)
         defer {
@@ -469,7 +469,8 @@ final class SystemStatsModuleTests: XCTestCase {
 
     @MainActor
     func testStoppingDiscardsPendingTelemetry() async throws {
-        let manager = StatsManager.shared
+        let manager = StatsManager.makeForTesting()
+        defer { manager.stopMonitoring() }
         manager.startMonitoring()
         // Let the first monitoring tick enqueue its background hardware request.
         await Task.yield()
@@ -487,15 +488,15 @@ final class SystemStatsModuleTests: XCTestCase {
 
     @MainActor
     func testCollapsedSummaryMonitoringPolicy() async throws {
+        let manager = StatsManager.makeForTesting()
         let defaults = UserDefaults.standard
         let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain); StatsManager.shared.stopMonitoring() }
+        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain); manager.stopMonitoring() }
         var arguments = previous
         arguments["enableStatsFeature"] = true
         arguments["showCollapsedStats"] = true
         arguments["statsStopWhenNotchCloses"] = true
         defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-        let manager = StatsManager.shared
         manager.updateMonitoringState(notchIsOpen: false, currentView: "other")
         XCTAssertTrue(manager.isMonitoring, "The collapsed summary needs live telemetry even with the close timeout enabled.")
         arguments["enableStatsFeature"] = false
