@@ -245,8 +245,12 @@ final class CodexUsageFileCache: @unchecked Sendable {
     fileprivate let lock = NSLock()
     fileprivate var entries: [String: Entry] = [:]
     fileprivate let capacity: Int
+    fileprivate let maxCachedDays: Int
 
-    init(capacity: Int = 4096) { self.capacity = max(0, capacity) }
+    init(capacity: Int = 4096, maxCachedDays: Int = 32768) {
+        self.capacity = max(0, capacity)
+        self.maxCachedDays = max(0, maxCachedDays)
+    }
 }
 
 enum CodexUsageScanner {
@@ -262,6 +266,7 @@ enum CodexUsageScanner {
         defer { cache?.lock.unlock() }
         var result: [Date: DayUsage] = [:]
         var quota: CodexLogQuota?
+        var cachedDays = cache?.entries.values.reduce(0) { $0 + $1.days.count } ?? 0
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey, .fileResourceIdentifierKey]
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: cache == nil ? nil : Array(keys), options: [.skipsHiddenFiles]) else {
             cache?.entries.removeAll()
@@ -278,16 +283,20 @@ enum CodexUsageScanner {
                 days = entry.days
                 fileQuota = entry.quota
             } else {
-                cache?.entries.removeValue(forKey: path)
+                if let removed = cache?.entries.removeValue(forKey: path) { cachedDays -= removed.days.count }
                 guard let snapshot = readFile(url) else { continue }
                 days = snapshot.days
                 fileQuota = snapshot.quota
                 // A log may be appended while being read. Recheck a fresh URL so
                 // a partial/changed read is never treated as an unchanged file.
                 if let cache, let stamp, stamp.size != nil, stamp.modified != nil,
-                   snapshot.complete, cache.entries.count < cache.capacity {
+                   snapshot.complete, cache.entries.count < cache.capacity,
+                   cachedDays + days.count <= cache.maxCachedDays {
                     let fresh = (try? URL(fileURLWithPath: path).resourceValues(forKeys: keys)).map(CodexUsageFileCache.Stamp.init)
-                    if stamp == fresh { cache.entries[path] = .init(stamp: stamp, days: days, quota: fileQuota) }
+                    if stamp == fresh {
+                        cache.entries[path] = .init(stamp: stamp, days: days, quota: fileQuota)
+                        cachedDays += days.count
+                    }
                 }
             }
             for (day, usage) in days {

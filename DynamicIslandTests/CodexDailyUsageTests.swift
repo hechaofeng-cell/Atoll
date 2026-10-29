@@ -150,6 +150,16 @@ final class CodexDailyUsageTests: XCTestCase {
         }
         XCTAssertEqual(scan(), 2)
         XCTAssertEqual(scan(), 1)
+        let dayLimitedCache = CodexUsageFileCache(capacity: 8, maxCachedDays: 1)
+        for expectedReads in [2, 1] {
+            reads = 0
+            let snapshot = CodexUsageScanner.scanLocal(root: root, cache: dayLimitedCache) { url in
+                reads += 1
+                return CodexUsageScanner.readLocalFile(url)
+            }
+            XCTAssertEqual(reads, expectedReads)
+            XCTAssertEqual(snapshot.days.values.first?.totalTokens, 220)
+        }
     }
 
     func testMergingRemoteUsageIncludesTokensWithoutDoubleCountingCache() {
