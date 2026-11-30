@@ -50,7 +50,9 @@ final class WindowSwitcherManager: ObservableObject {
     private var selection = WindowSwitcherSelection()
     private var isPresented = false
     private var captureTask: Task<Void, Never>?
+    private var captureToken = UUID()
     private var captureAgain = false
+    private var thumbnailCleanupWork: DispatchWorkItem?
     private var capturedAt: [CGWindowID: Date] = [:]
     private var capturedSourceSizes: [CGWindowID: CGSize] = [:]
     private var capturedPixelSizes: [CGWindowID: CGSize] = [:]
@@ -71,14 +73,21 @@ final class WindowSwitcherManager: ObservableObject {
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.suspendCache() }.store(in: &cancellables)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in self?.suspendCache() }.store(in: &cancellables)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.screensDidSleepNotification)
+            .receive(on: RunLoop.main).sink { [weak self] _ in self?.suspendCache() }.store(in: &cancellables)
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
                      NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
-                     NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+                     NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
             workspace.publisher(for: name).receive(on: RunLoop.main)
                 .sink { [weak self] _ in
-                    if name == NSWorkspace.didWakeNotification || name == NSWorkspace.sessionDidBecomeActiveNotification { self?.cacheSuspended = false }
+                    if name == NSWorkspace.didWakeNotification ||
+                       name == NSWorkspace.screensDidWakeNotification ||
+                       name == NSWorkspace.sessionDidBecomeActiveNotification {
+                        self?.cacheSuspended = false
+                    }
                     self?.observeCurrentFocus()
                     self?.scheduleRefresh()
                 }.store(in: &cancellables)
@@ -207,6 +216,8 @@ final class WindowSwitcherManager: ObservableObject {
 
     private func present(initialStep: Int, waitsForRelease: Bool) {
         cancel()
+        thumbnailCleanupWork?.cancel()
+        thumbnailCleanupWork = nil
         focusGeneration = UUID()
         self.waitsForRelease = waitsForRelease
         actionMessage = nil
@@ -280,8 +291,11 @@ final class WindowSwitcherManager: ObservableObject {
                 self.observeWindows(applications: applications, windows: found)
                 self.reconcileRequestedActions(found)
                 // Keep the visible session stable while the user chooses.
-                // New/closed windows enter the next invocation, never under a keypress.
-                self.captureThumbnails(token: generation)
+                // Capture thumbnails only while the switcher is actually open so
+                // background window focus changes do not continuously snapshot every window.
+                if self.isPresented {
+                    self.captureThumbnails(token: generation)
+                }
                 os_log("Window cache refreshed: %d items", log: self.logger, type: .info, found.count)
                 if self.refreshAgain { self.refreshAgain = false; self.scheduleRefresh() }
             }
@@ -343,7 +357,10 @@ final class WindowSwitcherManager: ObservableObject {
         refreshAgain = false
         captureTask?.cancel()
         captureTask = nil
+        captureToken = UUID()
         captureAgain = false
+        thumbnailCleanupWork?.cancel()
+        thumbnailCleanupWork = nil
         capturedAt = [:]
         capturedSourceSizes = [:]
         capturedPixelSizes = [:]
@@ -502,6 +519,25 @@ final class WindowSwitcherManager: ObservableObject {
         allWindows = []
         searchText = ""
         windows = []
+        captureTask?.cancel()
+        captureTask = nil
+        captureToken = UUID()
+        captureAgain = false
+        scheduleThumbnailCleanup()
+    }
+
+    private func scheduleThumbnailCleanup() {
+        thumbnailCleanupWork?.cancel()
+        guard !thumbnails.isEmpty else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isPresented else { return }
+            self.thumbnails = [:]
+            self.capturedAt = [:]
+            self.capturedSourceSizes = [:]
+            self.capturedPixelSizes = [:]
+        }
+        thumbnailCleanupWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     private func showPanel() {
@@ -577,19 +613,24 @@ final class WindowSwitcherManager: ObservableObject {
             let selected = windows[selectedIndex].id
             targets.sort { ($0.id == selected ? 0 : 1) < ($1.id == selected ? 0 : 1) }
         }
+        let runToken = UUID()
+        captureToken = runToken
         captureTask = Task { @MainActor [weak self] in
             defer {
-                if let self, self.cacheGeneration == token {
+                if let self, self.cacheGeneration == token, self.captureToken == runToken {
                     self.captureTask = nil
-                    if self.captureAgain { self.captureAgain = false; self.captureThumbnails(token: token) }
+                    if self.captureAgain, self.isPresented {
+                        self.captureAgain = false
+                        self.captureThumbnails(token: token)
+                    }
                 }
             }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return }
             let available = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
-            guard let owner = self else { return }
+            guard let owner = self, owner.captureToken == runToken else { return }
             let slots = owner.previewCaptureSlots()
             for target in targets {
-                guard !Task.isCancelled, let self, self.cacheGeneration == token else { return }
+                guard !Task.isCancelled, let self, self.cacheGeneration == token, self.captureToken == runToken else { return }
                 guard let window = available[target.id], window.frame.width > 0, window.frame.height > 0 else { continue }
                 let filter = SCContentFilter(desktopIndependentWindow: window)
                 let desired = (slots[target.id] ?? []).map { preview, scale in
@@ -631,7 +672,7 @@ final class WindowSwitcherManager: ObservableObject {
                 } else {
                     image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
                 }
-                guard !Task.isCancelled, self.cacheGeneration == token else { return }
+                guard !Task.isCancelled, self.cacheGeneration == token, self.captureToken == runToken else { return }
                 if let rawImage = image, self.cachedWindows.contains(where: { $0.id == target.id }) {
                     let image = WindowSwitcherThumbnailPolicy.preparedImage(rawImage, pixelSize: pixels)
                     let bitmap = NSBitmapImageRep(cgImage: image)

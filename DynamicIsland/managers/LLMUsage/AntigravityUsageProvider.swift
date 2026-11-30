@@ -43,9 +43,6 @@ struct AntigravityUsageProvider: UsageProvider {
     }
 
     func fetchSnapshot(now: Date) async throws -> UsageSnapshot {
-        var snapshot = UsageSnapshot()
-        snapshot.lastUpdated = now
-
         // The language server path needs no keychain token, so try it first —
         // reading the token item owned by the Gemini CLI otherwise triggers the
         // login keychain password prompt on every refresh.
@@ -61,12 +58,51 @@ struct AntigravityUsageProvider: UsageProvider {
             return lsSnapshot
         }
 
+        if let cliSnapshot = await fetchFromCLI(now: now) {
+            return cliSnapshot
+        }
+
         let token = try await loadKeychainToken()
         guard let token else {
             throw UsageError.notConfigured("Antigravity not signed in")
         }
 
         return try await fetchFromCloudCode(token: token, now: now)
+    }
+
+    private func fetchFromCLI(now: Date) async -> UsageSnapshot? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates = [home.appendingPathComponent(".local/bin/agy").path, "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+        guard let executable = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else { return nil }
+
+        let data: Data? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: executable)
+                task.arguments = ["--print", "/usage", "--output-format", "json"]
+                task.currentDirectoryURL = home
+                task.standardInput = FileHandle.nullDevice
+                task.standardError = FileHandle.nullDevice
+                let output = Pipe()
+                task.standardOutput = output
+                do {
+                    try task.run()
+                } catch {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                let watchdog = DispatchWorkItem { if task.isRunning { task.terminate() } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 12, execute: watchdog)
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                watchdog.cancel()
+                continuation.resume(returning: task.terminationStatus == 0 ? data : nil)
+            }
+        }
+        guard let data, let snapshot = parseQuotaSummary(data, now: now) else { return nil }
+        Self.log.info("Antigravity CLI: loaded quota for \(snapshot.models.count, privacy: .public) buckets")
+        return snapshot
     }
 
     // MARK: - Keychain
@@ -164,6 +200,7 @@ struct AntigravityUsageProvider: UsageProvider {
                 snapshot.today = usage.today
                 snapshot.week = usage.week
                 snapshot.session = usage.session
+                snapshot.hasAntigravityTokenUsage = true
             }
         } catch {
             Self.log.info("Antigravity token usage unavailable: \(String(describing: error), privacy: .public)")
@@ -507,16 +544,24 @@ struct AntigravityUsageProvider: UsageProvider {
 
     private func parseQuotaSummary(_ data: Data, now: Date) -> UsageSnapshot? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        let groups = (obj["response"] as? [String: Any])?["groups"] as? [[String: Any]] ?? obj["groups"] as? [[String: Any]]
-        guard let groups else { return nil }
+        let summary: [String: Any]
+        if let command = obj["command"] as? [String: Any] {
+            guard obj["status"] as? String == "SUCCESS",
+                  command["name"] as? String == "usage",
+                  let commandData = command["data"] as? [String: Any] else { return nil }
+            summary = commandData
+        } else {
+            summary = (obj["response"] as? [String: Any]) ?? obj
+        }
+        guard let groups = summary["groups"] as? [[String: Any]] ?? obj["groups"] as? [[String: Any]] else { return nil }
 
         var pooled: [String: (fraction: Double, resetTime: Date?)] = [:]
 
-        let bucketMap: [String: (pool: String, window: String, label: String, periodMs: Int)] = [
-            "gemini-5h": ("gemini", "session", "Session", 5 * 60 * 60 * 1000),
-            "gemini-weekly": ("gemini", "weekly", "Weekly", 7 * 24 * 60 * 60 * 1000),
-            "3p-5h": ("claude", "session", "Session", 5 * 60 * 60 * 1000),
-            "3p-weekly": ("claude", "weekly", "Weekly", 7 * 24 * 60 * 60 * 1000)
+        let bucketMap: [String: (pool: String, label: String)] = [
+            "gemini-5h": ("gemini", "Session"),
+            "gemini-weekly": ("gemini", "Weekly"),
+            "3p-5h": ("claude", "Session"),
+            "3p-weekly": ("claude", "Weekly")
         ]
 
         var models: [ModelUsage] = []
@@ -524,12 +569,12 @@ struct AntigravityUsageProvider: UsageProvider {
         for group in groups {
             guard let buckets = group["buckets"] as? [[String: Any]] else { continue }
             for bucket in buckets {
-                guard let id = bucket["bucketId"] as? String,
+                guard let id = (bucket["bucketId"] ?? bucket["id"]) as? String,
                       let spec = bucketMap[id],
-                      let fraction = bucket["remainingFraction"] as? Double,
+                      let fraction = (bucket["remainingFraction"] ?? bucket["remaining_fraction"]) as? Double,
                       fraction.isFinite else { continue }
 
-                let resetTime = (bucket["resetTime"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+                let resetTime = Self.date(bucket["resetTime"] ?? bucket["reset_time"])
                 pooled[id] = (fraction, resetTime)
 
                 let usedPct = (1 - max(0, min(1, fraction))) * 100
@@ -542,6 +587,7 @@ struct AntigravityUsageProvider: UsageProvider {
             }
         }
 
+        guard !models.isEmpty else { return nil }
         var snapshot = UsageSnapshot()
         snapshot.lastUpdated = now
         snapshot.models = models

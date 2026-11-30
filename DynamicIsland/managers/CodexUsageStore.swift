@@ -317,15 +317,23 @@ enum CodexUsageScanner {
         var buffer = Data()
         var complete = true
         do {
-            while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
-                buffer.append(chunk)
-                while let newline = buffer.firstIndex(of: 0x0A) {
-                    if let line = String(data: buffer[..<newline], encoding: .utf8) { reader.consume(line) }
-                    buffer.removeSubrange(...newline)
+            while true {
+                // Drain the file-read and JSON decoding temporaries after each chunk.
+                let didRead = try autoreleasepool {
+                    guard let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty else { return false }
+                    buffer.append(chunk)
+                    while let newline = buffer.firstIndex(of: 0x0A) {
+                        if let line = String(data: buffer[..<newline], encoding: .utf8) { reader.consume(line) }
+                        buffer.removeSubrange(...newline)
+                    }
+                    return true
                 }
+                if !didRead { break }
             }
         } catch { complete = false }
-        if let line = String(data: buffer, encoding: .utf8), !line.isEmpty { reader.consume(line) }
+        autoreleasepool {
+            if let line = String(data: buffer, encoding: .utf8), !line.isEmpty { reader.consume(line) }
+        }
         return (reader.days, reader.quota, complete)
     }
 

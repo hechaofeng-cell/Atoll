@@ -12,9 +12,16 @@ final class HardwareStatsCollector {
     private var accessories: [AccessoryBatteryReading] = []
     private var bluetoothAvailable = false
 
-    func collect(sensors: Bool, battery: Bool, bluetooth: Bool) -> HardwareStatsSnapshot {
+    func collect(
+        sensors: Bool,
+        battery: Bool,
+        bluetooth: Bool,
+        summaryPowerOnly: Bool = false
+    ) -> HardwareStatsSnapshot {
         var snapshot = HardwareStatsSnapshot()
-        if sensors { snapshot.sensors = readSensors() }
+        if sensors {
+            snapshot.sensors = summaryPowerOnly ? readSummaryPowerSensor() : readSensors()
+        }
         if battery { snapshot.battery = readBattery() }
         if bluetooth {
             // Accessory caches change slowly; do not poll them at the graph rate.
@@ -29,6 +36,14 @@ final class HardwareStatsCollector {
             lastBluetoothRead = .distantPast
         }
         return snapshot
+    }
+
+    private func readSummaryPowerSensor() -> [HardwareSensorReading] {
+        let key = "PSTR"
+        guard let kind = HardwareSensorKind.kind(for: key),
+              let value = SMC.shared.getValue(key, allowZero: true, logErrors: false, sensorOnly: true),
+              kind.accepts(value) else { return [] }
+        return [HardwareSensorReading(id: key, name: sensorName(key, kind: kind), kind: kind, value: value)]
     }
 
     private func readSensors() -> [HardwareSensorReading] {

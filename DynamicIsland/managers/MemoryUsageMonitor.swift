@@ -38,12 +38,11 @@ final class MemoryUsageMonitor {
 
     func startMonitoring() {
         guard monitorTask == nil else { return }
-        monitorTask = Task { [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled {
-                await self.evaluateMemoryFootprint()
+        monitorTask = Task { [weak self, pollInterval] in
+            while !Task.isCancelled, self != nil {
+                self?.evaluateMemoryFootprint()
                 do {
-                    try await Task.sleep(for: .seconds(self.pollInterval))
+                    try await Task.sleep(for: .seconds(pollInterval))
                 } catch {
                     break
                 }
@@ -56,13 +55,13 @@ final class MemoryUsageMonitor {
         monitorTask = nil
     }
 
-    private func evaluateMemoryFootprint() async {
-        guard let usage = currentResidentSize() else { return }
+    private func evaluateMemoryFootprint() {
+        guard let usage = currentPhysicalFootprint() else { return }
         if usage >= thresholdBytes {
             restartIfNeeded(currentUsage: usage)
         } else if Date().timeIntervalSince(lastLogSample) >= logSampleInterval {
             lastLogSample = Date()
-            Logger.log("[MemoryMonitor] Resident usage: \(formatMegabytes(usage)) MB", category: .memory)
+            Logger.log("[MemoryMonitor] Physical footprint: \(formatMegabytes(usage)) MB", category: .memory)
         }
     }
 
@@ -110,19 +109,20 @@ final class MemoryUsageMonitor {
         }
     }
 
-    private func currentResidentSize() -> UInt64? {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+    private func currentPhysicalFootprint() -> UInt64? {
+        var info = task_vm_info_data_t()
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
         let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
         guard result == KERN_SUCCESS else {
             Logger.log("[MemoryMonitor] task_info failed with code \(result)", category: .error)
             return nil
         }
-        return UInt64(info.resident_size)
+        return info.phys_footprint
     }
 
     private func formatMegabytes(_ bytes: UInt64) -> String {

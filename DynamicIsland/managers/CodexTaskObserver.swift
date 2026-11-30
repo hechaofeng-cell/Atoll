@@ -16,6 +16,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import AppKit
 import Foundation
 import SwiftUI
 import Defaults
@@ -70,6 +71,9 @@ final class CodexTaskObserver: ObservableObject {
 
     private let root: URL
     private var timer: Timer?
+    private var isStarted = false
+    private var isPausedForSleep = false
+    private var sleepObservers: [NSObjectProtocol] = []
     private var flashResetTask: Task<Void, Never>?
     private var isScanning = false
     private let scanQueue = DispatchQueue(label: "com.atoll.codex-task-scanner", qos: .utility)
@@ -92,6 +96,7 @@ final class CodexTaskObserver: ObservableObject {
     }
     private var remoteSnapshots: [String: RemoteSnapshot] = [:]
     private var remoteCompletionPending = false
+    private var deferredLocalCompletionPending = false
     private var pendingNotificationEventIDs: Set<String> = []
     private var completionGate = CodexTaskCompletionGate()
 
@@ -103,23 +108,22 @@ final class CodexTaskObserver: ObservableObject {
     // MARK: - Lifecycle
 
     func start() {
-        guard timer == nil else { return }
+        guard !isStarted else { return }
+        isStarted = true
+        isPausedForSleep = false
         monitoringGeneration = UUID()
         localScanner = CodexTaskLocalScanner(root: root)
         lastRemoteScanAt = Date()
-        let pollingTimer = Timer(
-            timeInterval: Self.pollInterval,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        timer = pollingTimer
-        RunLoop.main.add(pollingTimer, forMode: .common)
+        installSleepObservers()
+        schedulePollingTimer()
         // Run one immediately so a task started before launch is picked up.
         tick()
     }
 
     func stop() {
+        isStarted = false
+        isPausedForSleep = false
+        removeSleepObservers()
         timer?.invalidate()
         timer = nil
         flashResetTask?.cancel()
@@ -133,15 +137,75 @@ final class CodexTaskObserver: ObservableObject {
         if runningTaskCount != 0 { runningTaskCount = 0 }
         remoteSnapshots.removeAll()
         remoteCompletionPending = false
+        deferredLocalCompletionPending = false
         pendingNotificationEventIDs.removeAll()
         remoteTaskCount = 0
         completionGate.reset()
     }
 
+    private func schedulePollingTimer() {
+        timer?.invalidate()
+        let pollingTimer = Timer(
+            timeInterval: Self.pollInterval,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        timer = pollingTimer
+        RunLoop.main.add(pollingTimer, forMode: .common)
+    }
+
+    private func installSleepObservers() {
+        guard sleepObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        let sleepNames: [NSNotification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification
+        ]
+        let wakeNames: [NSNotification.Name] = [
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification
+        ]
+        for name in sleepNames {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.pauseForSleep() }
+            }
+            sleepObservers.append(token)
+        }
+        for name in wakeNames {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.resumeFromSleep() }
+            }
+            sleepObservers.append(token)
+        }
+    }
+
+    private func removeSleepObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in sleepObservers {
+            nc.removeObserver(token)
+        }
+        sleepObservers.removeAll()
+    }
+
+    private func pauseForSleep() {
+        guard isStarted, !isPausedForSleep else { return }
+        isPausedForSleep = true
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func resumeFromSleep() {
+        guard isStarted, isPausedForSleep else { return }
+        isPausedForSleep = false
+        schedulePollingTimer()
+        tick()
+    }
+
     // MARK: - Scanning
 
     private func tick() {
-        guard timer != nil else { return }
+        guard isStarted, !isPausedForSleep, timer != nil else { return }
         let now = Date()
         if now.timeIntervalSince(lastRemoteScanAt) >= Self.remotePollInterval {
             scheduleRemoteScanIfNeeded()
@@ -153,8 +217,16 @@ final class CodexTaskObserver: ObservableObject {
         scanQueue.async { [weak self] in
             let snapshot = scanner.scan()
             Task { @MainActor in
-                guard let self, self.timer != nil, self.monitoringGeneration == generation else { return }
+                guard let self, self.monitoringGeneration == generation else { return }
                 self.isScanning = false
+                if self.isPausedForSleep {
+                    if !snapshot.completions.isEmpty {
+                        self.pendingNotificationEventIDs.formUnion(snapshot.completions)
+                        self.deferredLocalCompletionPending = true
+                    }
+                    return
+                }
+                guard self.isStarted else { return }
                 self.applyLocalSnapshot(snapshot)
             }
         }
@@ -170,6 +242,8 @@ final class CodexTaskObserver: ObservableObject {
         let total = local.runningCount + remoteTaskCount + daemonCount
         let remoteCompleted = remoteCompletionPending
         remoteCompletionPending = false
+        let deferredLocalCompleted = deferredLocalCompletionPending
+        deferredLocalCompletionPending = false
         let notificationEventIDs = pendingNotificationEventIDs.union(local.completions)
         pendingNotificationEventIDs.removeAll()
         if runningTaskCount != total { runningTaskCount = total }
@@ -183,7 +257,7 @@ final class CodexTaskObserver: ObservableObject {
         }
         let confirmedThrough = min(local.confirmedThrough, remoteSnapshots.values.map(\.observedAt).min() ?? now)
         let finished = completionGate.update(
-            events: (!local.completions.isEmpty || remoteCompleted) ? notificationEventIDs : [],
+            events: (!local.completions.isEmpty || remoteCompleted || deferredLocalCompleted) ? notificationEventIDs : [],
             isRunning: total > 0, isReliable: local.reliable && remoteReliable,
             confirmedThrough: confirmedThrough, now: now
         )
@@ -194,6 +268,7 @@ final class CodexTaskObserver: ObservableObject {
         isCompletionFlashing = true
         completionToken += 1
         playCompletionChimeIfEnabled()
+        postDesktopCompletionNotification()
         CodexWatchNotificationService.shared.notifyCompletion(eventIDs: eventIDs)
 
         flashResetTask?.cancel()
@@ -334,7 +409,9 @@ final class CodexTaskObserver: ObservableObject {
                 if let snapshot = Self.runRemoteScan(host: host) { snapshots[host] = snapshot }
             }
             Task { @MainActor in
-                guard let self, self.timer != nil, self.monitoringGeneration == generation else { return }
+                guard let self, self.monitoringGeneration == generation else { return }
+                self.isRemoteScanInFlight = false
+                guard self.isStarted else { return }
                 for (host, snapshot) in snapshots {
                     if let previous = self.remoteSnapshots[host],
                        !snapshot.completions.subtracting(previous.completions).isEmpty {
@@ -343,7 +420,6 @@ final class CodexTaskObserver: ObservableObject {
                     }
                     self.remoteSnapshots[host] = snapshot
                 }
-                self.isRemoteScanInFlight = false
             }
         }
     }
@@ -359,6 +435,8 @@ final class CodexTaskObserver: ObservableObject {
         process.standardInput = stdinPipe.fileHandleForReading
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         do { try process.run() } catch { return nil }
         // Retain the reader only in SSH so an early exit is visible as EPIPE.
         try? stdinPipe.fileHandleForReading.close()
@@ -366,10 +444,8 @@ final class CodexTaskObserver: ObservableObject {
             if process.isRunning { process.terminate() }
             return nil
         }
-        let deadline = Date().addingTimeInterval(sshTimeoutSeconds)
-        while process.isRunning && Date() < deadline { usleep(100_000) }
-        if process.isRunning {
-            process.terminate()
+        if finished.wait(timeout: .now() + sshTimeoutSeconds) == .timedOut {
+            if process.isRunning { process.terminate() }
             return nil
         }
         guard process.terminationStatus == 0 else { return nil }
@@ -393,6 +469,28 @@ final class CodexTaskObserver: ObservableObject {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
             process.arguments = [sound]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+        }
+    }
+
+    private func postDesktopCompletionNotification() {
+        let candidates = [
+            "/opt/homebrew/bin/terminal-notifier",
+            "/usr/local/bin/terminal-notifier"
+        ]
+        guard let notifierPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: notifierPath)
+            process.arguments = [
+                "-title", "Codex",
+                "-message", "任务完成",
+                "-group", "atoll-codex-complete"
+            ]
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             try? process.run()

@@ -267,6 +267,8 @@ class ClipboardManager: ObservableObject {
     private var dragResetWork: DispatchWorkItem?
 
     private var timer: Timer?
+    private var isPausedForSleep = false
+    private var sleepObservers: [NSObjectProtocol] = []
     private let processingQueue = DispatchQueue(label: "com.atoll.clipboard.processing", qos: .utility)
     private var isProcessingClipboard = false
     private var monitoringGeneration = UUID()
@@ -427,18 +429,58 @@ class ClipboardManager: ObservableObject {
         guard !isMonitoring else { return }
         
         isMonitoring = true
+        isPausedForSleep = false
         monitoringGeneration = UUID()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.checkClipboard()
-        }
+        installSleepObservers()
+        scheduleClipboardTimer()
     }
     
     func stopMonitoring() {
         monitoringGeneration = UUID()
         isProcessingClipboard = false
         isMonitoring = false
+        isPausedForSleep = false
+        removeSleepObservers()
         timer?.invalidate()
         timer = nil
+    }
+
+    private func scheduleClipboardTimer() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.checkClipboard()
+        }
+    }
+
+    private func installSleepObservers() {
+        guard sleepObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.isMonitoring, !self.isPausedForSleep else { return }
+                self.isPausedForSleep = true
+                self.timer?.invalidate()
+                self.timer = nil
+            }
+            sleepObservers.append(token)
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.isMonitoring, self.isPausedForSleep else { return }
+                self.isPausedForSleep = false
+                self.scheduleClipboardTimer()
+                self.checkClipboard()
+            }
+            sleepObservers.append(token)
+        }
+    }
+
+    private func removeSleepObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in sleepObservers {
+            nc.removeObserver(token)
+        }
+        sleepObservers.removeAll()
     }
     
     /// Mark a drag-out as in progress and arm a bounded safety reset. SwiftUI `.onDrag`

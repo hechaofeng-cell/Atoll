@@ -11,14 +11,19 @@ final class CodexTaskLocalScanner: @unchecked Sendable {
     }
 
     static let discoveryInterval: TimeInterval = 5
+    static let fullDiscoveryInterval: TimeInterval = 30
     private static let trackedFileCount = 10
     private static let staleTimeout: TimeInterval = 1800
     private let root: URL
     private let scanLock = NSLock()
     private var recentFiles: [URL] = []
+    private var recentBucketPaths: Set<String> = []
     private var lastDiscoveryAttempt: Date?
+    private var lastFullDiscoveryAttempt: Date?
     private var discoveryConfirmedAt = Date.distantPast
     private var discoveryLookback = Date.distantPast
+    private var fullDiscoveryConfirmedAt = Date.distantPast
+    private var fullDiscoveryLookback = Date.distantPast
     private var discoveryReliable = false
     private var hasPrimed = false
     private var offsets: [String: UInt64] = [:]
@@ -37,13 +42,25 @@ final class CodexTaskLocalScanner: @unchecked Sendable {
         completions.removeAll()
         // Retain a startup cutoff even if the first directory read fails. A later
         // successful scan must not replay completions from before monitoring began.
-        if !hasPrimed { discoveryConfirmedAt = now }
+        if !hasPrimed {
+            discoveryConfirmedAt = now
+            discoveryLookback = now
+            fullDiscoveryConfirmedAt = now
+            fullDiscoveryLookback = now
+        }
+        let needsFullDiscovery = lastFullDiscoveryAttempt.map({ now.timeIntervalSince($0) >= Self.fullDiscoveryInterval }) ?? true
         if lastDiscoveryAttempt.map({ now.timeIntervalSince($0) >= Self.discoveryInterval }) ?? true {
             lastDiscoveryAttempt = now
-            if let discovered = discoverRecentFiles() {
+            if let result = discoverRecentFiles(at: now, fullWalk: needsFullDiscovery) {
                 discoveryLookback = discoveryConfirmedAt
                 discoveryConfirmedAt = now
-                recentFiles = discovered
+                if result.didFullWalk {
+                    lastFullDiscoveryAttempt = now
+                    fullDiscoveryLookback = fullDiscoveryConfirmedAt
+                    fullDiscoveryConfirmedAt = now
+                }
+                recentFiles = result.files
+                recentBucketPaths = result.recentBucketPaths
                 discoveryReliable = true
             } else {
                 discoveryReliable = false
@@ -56,8 +73,9 @@ final class CodexTaskLocalScanner: @unchecked Sendable {
         let files = recentFiles + activePaths.subtracting(recentPaths).map { URL(fileURLWithPath: $0) }
         var reliable = discoveryReliable
         for url in files {
+            let lookback = recentBucketPaths.contains(url.path) ? discoveryLookback : fullDiscoveryLookback
             let readSucceeded = offsets[url.path] == nil
-                ? recoverState(from: url, completedSince: hasPrimed ? discoveryLookback : nil, now: now)
+                ? recoverState(from: url, completedSince: hasPrimed ? lookback : nil, now: now)
                 : readNewBytes(from: url, now: now)
             if !readSucceeded { reliable = false }
         }
@@ -79,26 +97,76 @@ final class CodexTaskLocalScanner: @unchecked Sendable {
                         confirmedThrough: discoveryConfirmedAt)
     }
 
-    private func discoverRecentFiles() -> [URL]? {
+    private func discoverRecentFiles(at now: Date, fullWalk: Bool) -> (files: [URL], didFullWalk: Bool, recentBucketPaths: Set<String>)? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: root.path) else { return [] }
-        var failed = false
-        guard let enumerator = fm.enumerator(
-            at: root, includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles], errorHandler: { _, _ in failed = true; return true }
-        ) else { return nil }
+        guard fm.fileExists(atPath: root.path) else { return ([], true, []) }
+
         var files: [(url: URL, modified: Date, order: Int)] = []
-        for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]) else {
-                failed = true
-                continue
-            }
-            files.append((url, values.contentModificationDate ?? .distantPast, files.count))
+        var didFullWalk = fullWalk
+        var bucketPaths = Set<String>()
+
+        let calendar = Calendar.current
+        let dayDirs: [URL] = [0, -1].compactMap { offset in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: now) else { return nil }
+            let comps = calendar.dateComponents([.year, .month, .day], from: day)
+            guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
+            let dir = root
+                .appendingPathComponent(String(format: "%04d", y))
+                .appendingPathComponent(String(format: "%02d", m))
+                .appendingPathComponent(String(format: "%02d", d))
+            return fm.fileExists(atPath: dir.path) ? dir : nil
         }
-        guard !failed else { return nil }
-        // Drop metadata for files that no longer exist, but keep known helpers cached.
-        let paths = Set(files.map { $0.url.path })
-        mainSessionCache = mainSessionCache.filter { paths.contains($0.key) }
+
+        if !fullWalk {
+            // Fast path: scan only today's and yesterday's YYYY/MM/DD buckets plus currently tracked files.
+            if dayDirs.isEmpty {
+                // Flat test directories or empty recent buckets fall back to full walk.
+                didFullWalk = true
+            } else {
+                var seenPaths = Set<String>()
+                for dir in dayDirs {
+                    guard let entries = try? fm.contentsOfDirectory(
+                        at: dir,
+                        includingPropertiesForKeys: [.contentModificationDateKey],
+                        options: [.skipsHiddenFiles]
+                    ) else { return nil }
+                    for url in entries where url.pathExtension == "jsonl" {
+                        bucketPaths.insert(url.path)
+                        guard seenPaths.insert(url.path).inserted else { continue }
+                        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                        files.append((url, values?.contentModificationDate ?? .distantPast, files.count))
+                    }
+                }
+                for url in recentFiles where seenPaths.insert(url.path).inserted {
+                    guard fm.fileExists(atPath: url.path) else { continue }
+                    let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.contentModificationDateKey])
+                    files.append((url, values?.contentModificationDate ?? .distantPast, files.count))
+                }
+            }
+        }
+
+        if didFullWalk {
+            let dayPrefixes = dayDirs.map { $0.path + "/" }
+            var failed = false
+            guard let enumerator = fm.enumerator(
+                at: root, includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles], errorHandler: { _, _ in failed = true; return true }
+            ) else { return nil }
+            for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+                guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]) else {
+                    failed = true
+                    continue
+                }
+                if dayPrefixes.contains(where: { url.path.hasPrefix($0) }) {
+                    bucketPaths.insert(url.path)
+                }
+                files.append((url, values.contentModificationDate ?? .distantPast, files.count))
+            }
+            guard !failed else { return nil }
+            // Drop metadata for files that no longer exist, but keep known helpers cached.
+            let paths = Set(files.map { $0.url.path })
+            mainSessionCache = mainSessionCache.filter { paths.contains($0.key) }
+        }
 
         // Build a newest-first heap in linear time, then inspect only as many
         // entries as needed to find ten main sessions. Preserve discovery order
@@ -130,7 +198,7 @@ final class CodexTaskLocalScanner: @unchecked Sendable {
             mainFiles.append(url)
             if mainFiles.count >= Self.trackedFileCount { break }
         }
-        return mainFiles
+        return (mainFiles, didFullWalk, bucketPaths)
     }
 
     private func isMainSession(_ url: URL) -> Bool {

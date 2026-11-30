@@ -490,6 +490,7 @@ class StatsManager: ObservableObject {
     // Reused across monitoring sessions; the frequency baseline holds only one sample.
     private lazy var cpuSensorCollector = CPUSensorCollector()
     private var cancellables = Set<AnyCancellable>()
+    private var isPausedForSleep = false
     private let minUpdateInterval: TimeInterval = 1.0
     private let maxUpdateInterval: TimeInterval = 60.0
     private let notchCloseStopDelay: TimeInterval = 3.0
@@ -531,6 +532,41 @@ class StatsManager: ObservableObject {
                 self.delayedStopTimer = nil
             }
         }.store(in: &cancellables)
+
+        let workspaceNC = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
+            workspaceNC.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.pauseForDisplaySleep()
+                }.store(in: &cancellables)
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            workspaceNC.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.resumeFromDisplaySleep()
+                }.store(in: &cancellables)
+        }
+    }
+
+    private func pauseForDisplaySleep() {
+        guard isMonitoring, !isPausedForSleep else { return }
+        isPausedForSleep = true
+        monitoringTimer?.invalidate()
+        monitoringTimer = nil
+    }
+
+    private func resumeFromDisplaySleep() {
+        guard isPausedForSleep else { return }
+        isPausedForSleep = false
+        guard isMonitoring else { return }
+        hasSystemBaseline = false
+        previousTimestamp = Date()
+        previousInterfaceCounters.removeAll()
+        previousCPULoadInfo = nil
+        previousCpuInfo = nil
+        scheduleMonitoringTimer()
     }
     
     deinit {
@@ -588,6 +624,7 @@ class StatsManager: ObservableObject {
             delayedStopTimer = nil
         }
         if visible && isMonitoring {
+            refreshHardwareStats()
             refreshProcessStatsIfNeeded()
             refreshProcessIOStats()
         } else if !visible && isMonitoring {
@@ -630,6 +667,7 @@ class StatsManager: ObservableObject {
         delayedStopTimer?.invalidate()
         
         isMonitoring = false
+        isPausedForSleep = false
         compactDetailsVisible = false
         monitoringGeneration = UUID()
         hardware = HardwareStatsSnapshot()
@@ -898,23 +936,33 @@ class StatsManager: ObservableObject {
     @MainActor
     private func refreshHardwareStats() {
         guard !hardwareRefreshInFlight else { return }
-        let sensors = Defaults[.showSensorsGraph] || Defaults[.showCollapsedStats]
-        let battery = Defaults[.showBatteryGraph]
-        let bluetooth = Defaults[.showBluetoothGraph]
-        // CPU details are sampled even when the optional hardware graphs are hidden.
+        let detailsVisible = shouldMonitorForStats || compactDetailsVisible || lastNotchState == "open"
+        let wantFullSensors = detailsVisible && Defaults[.showSensorsGraph]
+        let wantSummaryPower = !wantFullSensors && Defaults[.showCollapsedStats]
+        let sensors = wantFullSensors || wantSummaryPower
+        let battery = detailsVisible && Defaults[.showBatteryGraph]
+        let bluetooth = detailsVisible && Defaults[.showBluetoothGraph]
+        guard detailsVisible || sensors || battery || bluetooth else { return }
         // Share the existing in-flight gate so slow hardware reads cannot pile up.
         hardwareRefreshInFlight = true
         let generation = monitoringGeneration
         hardwareQueue.async { [weak self] in
             guard let self else { return }
-            let temperature = self.cpuSensorCollector.readTemperature()
-            let frequency = self.cpuSensorCollector.readFrequency()
-            let snapshot = self.hardwareCollector.collect(sensors: sensors, battery: battery, bluetooth: bluetooth)
+            let temperature = detailsVisible ? self.cpuSensorCollector.readTemperature() : nil
+            let frequency = detailsVisible ? self.cpuSensorCollector.readFrequency() : nil
+            let snapshot = self.hardwareCollector.collect(
+                sensors: sensors,
+                battery: battery,
+                bluetooth: bluetooth,
+                summaryPowerOnly: wantSummaryPower
+            )
             DispatchQueue.main.async {
                 self.hardwareRefreshInFlight = false
                 // A stopped or restarted session must not publish an older result.
                 guard self.isMonitoring, self.monitoringGeneration == generation else { return }
-                self.cpuTemperature = temperature
+                if let temperature {
+                    self.cpuTemperature = temperature
+                }
                 if let frequency {
                     self.cpuFrequency = frequency
                 }
@@ -923,7 +971,7 @@ class StatsManager: ObservableObject {
                 if !Defaults[.showBatteryGraph] { current.battery = nil }
                 if !Defaults[.showBluetoothGraph] { current.accessories = []; current.bluetoothAvailable = false }
                 self.hardware = current
-                if sensors, let temperature = self.cpuTemperature.celsius {
+                if wantFullSensors, let temperature = self.cpuTemperature.celsius {
                     self.updateHistory(value: temperature, history: &self.temperatureHistory)
                 }
                 if let percentage = current.battery?.percentage {

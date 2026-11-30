@@ -153,11 +153,12 @@ struct NotchLLMUsageView: View {
                 quotaGauge("Weekly", limit)
             }
             
-            // Token counts and estimated cost read from the language server's
-            // conversation history (all pools; Antigravity does not split them).
-            VStack(alignment: .leading, spacing: 4) {
-                window("Today", snap.today, compact: true)
-                window("Week", snap.week, compact: true)
+            if snap.hasAntigravityTokenUsage {
+                // Conversation history includes both model pools.
+                VStack(alignment: .leading, spacing: 4) {
+                    window("Today", snap.today, compact: true)
+                    window("Week", snap.week, compact: true)
+                }
             }
         }
     }

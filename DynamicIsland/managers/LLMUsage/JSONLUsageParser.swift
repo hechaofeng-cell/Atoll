@@ -180,43 +180,43 @@ struct JSONLUsageParser {
         }
 
         while true {
-            let chunk = handle.readData(ofLength: chunkSize)
-            if chunk.isEmpty { break }
-            buffer.append(chunk)
+            // Drain the file-read and JSON decoding temporaries after each chunk.
+            let didRead = autoreleasepool {
+                let chunk = handle.readData(ofLength: chunkSize)
+                guard !chunk.isEmpty else { return false }
+                buffer.append(chunk)
 
-            // Process complete lines from buffer
-            while let newlineRange = buffer.firstIndex(of: UInt8(ascii: "\n")) {
-                let lineData = buffer.subdata(in: buffer.startIndex..<newlineRange)
-                buffer.removeSubrange(buffer.startIndex...newlineRange)
+                // Process complete lines from buffer
+                while let newlineRange = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                    let lineData = buffer.subdata(in: buffer.startIndex..<newlineRange)
+                    buffer.removeSubrange(buffer.startIndex...newlineRange)
 
-                if discardingOversized {
-                    // We were discarding an oversized record; this newline ends it.
-                    discardingOversized = false
-                    continue
+                    if discardingOversized {
+                        // This newline ends the oversized record.
+                        discardingOversized = false
+                        continue
+                    }
+
+                    guard lineData.count <= maxRecordSize,
+                          let line = String(data: lineData, encoding: .utf8) else { continue }
+                    processLine(line)
                 }
 
-                // Skip oversized terminated records before decoding
-                if lineData.count > maxRecordSize {
-                    continue
+                if buffer.count > maxRecordSize {
+                    discardingOversized = true
+                    buffer.removeFirst(buffer.count - maxRecordSize)
                 }
-
-                guard let line = String(data: lineData, encoding: .utf8) else { continue }
-                processLine(line)
+                return true
             }
-
-            // Bound buffer growth: if buffer exceeds maxRecordSize without a newline,
-            // discard data up to the next newline when it arrives
-            if buffer.count > maxRecordSize {
-                discardingOversized = true
-                buffer.removeFirst(buffer.count - maxRecordSize)
-            }
+            if !didRead { break }
         }
 
-        // Process any remaining data in buffer (last line without trailing newline)
-        // but only if it's within the size limit and we're not discarding
-        if !buffer.isEmpty && buffer.count <= maxRecordSize && !discardingOversized,
-           let line = String(data: buffer, encoding: .utf8) {
-            processLine(line)
+        // A file can end with a valid record that has no trailing newline.
+        autoreleasepool {
+            if !buffer.isEmpty, buffer.count <= maxRecordSize, !discardingOversized,
+               let line = String(data: buffer, encoding: .utf8) {
+                processLine(line)
+            }
         }
     }
 
