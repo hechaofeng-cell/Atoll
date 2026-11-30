@@ -489,8 +489,7 @@ struct ClipboardPanelItemRow: View {
     @State private var copyResetWorkItem: DispatchWorkItem?
 
     private var thumbnail: NSImage? {
-        guard item.type == .image, let data = item.getImageData() else { return nil }
-        return NSImage(data: data)
+        item.getThumbnail(maxPixelSize: 160)
     }
 
     var body: some View {

@@ -20,6 +20,7 @@ import AppKit
 import SwiftUI
 import Combine
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 import Defaults
 
@@ -39,6 +40,12 @@ struct ClipboardItem: Identifiable, Codable {
     /// pruned as items leave, so it stays bounded by the history size.
     private static var inMemoryImages: [UUID: Data] = [:]
     private static let inMemoryImagesLock = NSLock()
+    private static let thumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
 
     static func pruneInMemoryImages(keeping ids: Set<UUID>) {
         inMemoryImagesLock.lock()
@@ -139,6 +146,43 @@ struct ClipboardItem: Identifiable, Codable {
         guard let fileName = imageFileName else { return nil }
         let fileURL = ClipboardManager.clipboardDataDirectory.appendingPathComponent(fileName)
         return try? Data(contentsOf: fileURL)
+    }
+
+    /// Returns a cached, downsampled thumbnail for UI previews without decoding
+    /// full-resolution Retina PNGs into memory. Full bytes remain untouched for paste.
+    func getThumbnail(maxPixelSize: Int = 160) -> NSImage? {
+        guard type == .image else { return nil }
+        let cacheKey = "\(id.uuidString):\(maxPixelSize)" as NSString
+        if let cached = ClipboardItem.thumbnailCache.object(forKey: cacheKey) {
+            return cached
+        }
+
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        let source: CGImageSource?
+        if let inMemory = ClipboardItem.inMemoryImage(for: id) {
+            source = CGImageSourceCreateWithData(inMemory as CFData, sourceOptions as CFDictionary)
+        } else if let fileName = imageFileName {
+            let fileURL = ClipboardManager.clipboardDataDirectory.appendingPathComponent(fileName)
+            source = CGImageSourceCreateWithURL(fileURL as CFURL, sourceOptions as CFDictionary)
+        } else {
+            source = nil
+        }
+
+        guard let source else { return nil }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize),
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: false
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let cost = cgImage.bytesPerRow * cgImage.height
+        ClipboardItem.thumbnailCache.setObject(image, forKey: cacheKey, cost: cost)
+        return image
     }
     
     // Helper to check if this item has the same content as another
