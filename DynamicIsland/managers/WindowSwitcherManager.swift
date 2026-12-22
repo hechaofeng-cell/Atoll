@@ -33,6 +33,7 @@ final class WindowSwitcherManager: ObservableObject {
     private var refreshWork: DispatchWorkItem?
     private var refreshInFlight = false
     private var refreshAgain = false
+    private var retryPolicy = SwitcherRetryPolicy()
     private var lastRefresh = Date.distantPast
     private var windowObservers: [pid_t: AXObserver] = [:]
     private var focusGeneration = UUID()
@@ -274,12 +275,18 @@ final class WindowSwitcherManager: ObservableObject {
                 icon: previous[app.processIdentifier]?.icon ?? WindowSwitcherCatalog.iconWithoutPadding(app.icon))
         }
         let applications = cachedApplications
+        let priorWindows = cachedWindows
+        let retry = retryPolicy
+        let interactive = isPresented
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let found = WindowSwitcherCatalog.windows(applications: applications, frontmostPID: frontmost)
+            let (found, nextRetry) = WindowSwitcherCatalog.windows(
+                applications: applications, frontmostPID: frontmost, previous: priorWindows,
+                retry: retry, interactive: interactive)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.refreshInFlight = false
                 guard self.cacheGeneration == generation else { self.scheduleRefresh(); return }
+                self.retryPolicy = nextRetry
                 self.cachedWindows = self.orderedByRecentFocus(found)
                 self.observeCurrentFocus()
                 self.lastRefresh = Date()
@@ -309,6 +316,7 @@ final class WindowSwitcherManager: ObservableObject {
                 CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
             }
         }
+        let windowsByPID = Dictionary(grouping: windows, by: \.pid)
         for pid in pids {
             if windowObservers[pid] == nil {
                 var observer: AXObserver?
@@ -331,7 +339,7 @@ final class WindowSwitcherManager: ObservableObject {
                 }
             }
             guard let observer = windowObservers[pid] else { continue }
-            for window in windows where window.pid == pid && !observedWindows.contains(window.id) {
+            for window in windowsByPID[pid] ?? [] where !observedWindows.contains(window.id) {
                 guard let element = window.element else { continue }
                 observedWindows.insert(window.id)
                 let context = Unmanaged.passUnretained(self).toOpaque()
@@ -370,6 +378,7 @@ final class WindowSwitcherManager: ObservableObject {
         windowObservers.removeAll()
         observedWindows.removeAll()
         cachedWindows = []
+        retryPolicy = SwitcherRetryPolicy()
         cachedApplications = []
         thumbnails = [:]
     }

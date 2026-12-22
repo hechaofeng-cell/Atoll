@@ -61,7 +61,7 @@ final class CodexTaskObserver: ObservableObject {
     private static let completionFlashDuration: TimeInterval = 3.0
 
     /// How old the daemon's snapshot may be before we stop trusting it.
-    private static let daemonStaleTimeout: TimeInterval = 15
+    nonisolated private static let daemonStaleTimeout: TimeInterval = 15
 
     /// SSH polling is expensive; use elapsed time so slow local scans do not change its cadence.
     private static let remotePollInterval: TimeInterval = 10
@@ -106,6 +106,15 @@ final class CodexTaskObserver: ObservableObject {
     }
 
     // MARK: - Lifecycle
+
+    func syncMonitoring() {
+        if Defaults[.showCodexTaskIndicator] || Defaults[.codexTaskCompletionSound]
+            || Defaults[.codexWatchNotifications] || Defaults[.codexDesktopNotifications] {
+            start()
+        } else if isStarted {
+            stop()
+        }
+    }
 
     func start() {
         guard !isStarted else { return }
@@ -216,6 +225,7 @@ final class CodexTaskObserver: ObservableObject {
         let generation = monitoringGeneration
         scanQueue.async { [weak self] in
             let snapshot = scanner.scan()
+            let daemon = Self.readDaemonStatus()
             Task { @MainActor in
                 guard let self, self.monitoringGeneration == generation else { return }
                 self.isScanning = false
@@ -227,13 +237,12 @@ final class CodexTaskObserver: ObservableObject {
                     return
                 }
                 guard self.isStarted else { return }
-                self.applyLocalSnapshot(snapshot)
+                self.applyLocalSnapshot(snapshot, daemon: daemon)
             }
         }
     }
 
-    private func applyLocalSnapshot(_ local: CodexTaskLocalScanner.Snapshot) {
-        let daemon = readDaemonStatus()
+    private func applyLocalSnapshot(_ local: CodexTaskLocalScanner.Snapshot, daemon: DaemonStatus?) {
         let now = Date()
         let configuredHosts = Set(remoteHostList())
         remoteSnapshots = remoteSnapshots.filter { configuredHosts.contains($0.key) && now.timeIntervalSince($0.value.updatedAt) < 30 }
@@ -268,7 +277,7 @@ final class CodexTaskObserver: ObservableObject {
         isCompletionFlashing = true
         completionToken += 1
         playCompletionChimeIfEnabled()
-        postDesktopCompletionNotification()
+        if Defaults[.codexDesktopNotifications] { postDesktopCompletionNotification() }
         CodexWatchNotificationService.shared.notifyCompletion(eventIDs: eventIDs)
 
         flashResetTask?.cancel()
@@ -291,7 +300,7 @@ final class CodexTaskObserver: ObservableObject {
 
     /// Reads `~/.codex-task-status.json`. Returns nil when the daemon is not
     /// running or the file has gone stale, so we fall back to local scanning.
-    private func readDaemonStatus() -> DaemonStatus? {
+    nonisolated private static func readDaemonStatus() -> DaemonStatus? {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex-task-status.json")
         guard let data = try? Data(contentsOf: url),

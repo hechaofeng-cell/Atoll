@@ -48,7 +48,8 @@ struct ContentView: View {
     @ObservedObject var timerManager = TimerManager.shared
     @ObservedObject var reminderManager = ReminderLiveActivityManager.shared
     @ObservedObject var batteryModel = BatteryStatusViewModel.shared
-    @ObservedObject var statsManager = StatsManager.shared
+    // Stats subviews observe readings directly. The root only controls sampling.
+    private var statsManager: StatsManager { .shared }
     @ObservedObject var recordingManager = ScreenRecordingManager.shared
     @ObservedObject var privacyManager = PrivacyIndicatorManager.shared
     @ObservedObject var doNotDisturbManager = DoNotDisturbManager.shared
@@ -988,8 +989,7 @@ struct ContentView: View {
                     clearMusicControlVisibilityDeadline()
                 }
                 enqueueMusicControlWindowSync(forceRefresh: true)
-                startHiddenEdgeHoverPolling()
-                codexTaskObserver.start()
+                syncHoverPolling()
                 // Deterministic teardown for borderless panels (`.onDisappear` is
                 // unreliable); the window-cleanup path calls this before closing.
                 vm.onViewTeardown = { performViewTeardown() }
@@ -1075,7 +1075,9 @@ struct ContentView: View {
                     enqueueMusicControlWindowSync(forceRefresh: true, delay: 0.05)
                 }
             }
+            .onChange(of: shouldUseHiddenEdgeHoverPolling) { _, _ in syncHoverPolling() }
             .onChange(of: isHovering) { _, hovering in
+                syncHoverPolling()
                 if shouldShowMusicControlWindow() {
                     enqueueMusicControlWindowSync(forceRefresh: true, delay: hovering ? 0.05 : 0.12)
                 }
@@ -2300,7 +2302,11 @@ struct ContentView: View {
         isHoveringClosedMusicWaveformControl = false
     }
 
-    private func startHiddenEdgeHoverPolling() {
+    private func syncHoverPolling() {
+        guard shouldUseHiddenEdgeHoverPolling || (isHovering && interactionsEnabled) else {
+            stopHiddenEdgeHoverPolling()
+            return
+        }
         guard hiddenEdgeHoverPollingTask == nil else { return }
 
         hiddenEdgeHoverPollingTask = Task { @MainActor in
@@ -2319,23 +2325,13 @@ struct ContentView: View {
                         self.stopHoverClickMonitor()
                         self.finishHoverExit()
                     }
+                } else {
+                    break
                 }
-
-                try? await Task.sleep(for: .milliseconds(self.hiddenEdgeHoverPollingIntervalMs()))
+                try? await Task.sleep(for: .milliseconds(self.shouldUseHiddenEdgeHoverPolling ? 50 : 100))
             }
-
-            self.hiddenEdgeHoverPollingTask = nil
+            if !Task.isCancelled { self.hiddenEdgeHoverPollingTask = nil }
         }
-    }
-
-    private func hiddenEdgeHoverPollingIntervalMs() -> Int {
-        if shouldUseHiddenEdgeHoverPolling {
-            return 50
-        }
-        if isHovering && interactionsEnabled {
-            return 100
-        }
-        return 1_000
     }
 
     private func stopHiddenEdgeHoverPolling() {

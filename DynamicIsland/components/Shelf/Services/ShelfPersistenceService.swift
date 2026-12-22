@@ -33,25 +33,52 @@ final class ShelfPersistenceService {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    private init() {
+    // All pending state and disk access are serialized on this queue.
+    private let queue = DispatchQueue(label: "Atoll.shelf.persistence", qos: .utility)
+    private var pending: [ShelfItem]?
+    private var scheduled = false
+    private var cleanup: [ShelfItem] = []
+    private var needsBackup = false
+    private var readFailed = false
+    private var retries = 0
+
+    private convenience init() {
         let fm = FileManager.default
         let support = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let dir = (support ?? fm.temporaryDirectory).appendingPathComponent("DynamicIsland", isDirectory: true).appendingPathComponent("Shelf", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        fileURL = dir.appendingPathComponent("items.json")
-        encoder.outputFormatting = [.prettyPrinted]
+        self.init(fileURL: dir.appendingPathComponent("items.json"))
+    }
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
         decoder.dateDecodingStrategy = .iso8601
         encoder.dateEncodingStrategy = .iso8601
     }
 
     func load() -> [ShelfItem] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+        queue.sync { readItems() }
+    }
+
+    private func readItems() -> [ShelfItem] {
+        if let pending { return pending }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        } catch {
+            readFailed = true
+            NSLog("Shelf unavailable; preserving existing file: %@", error.localizedDescription)
+            return []
+        }
         
         // Try to decode as array first (normal case)
         if let items = try? decoder.decode([ShelfItem].self, from: data) {
             return items
         }
         
+        needsBackup = true
         // If array decoding fails, try to decode individual items
         do {
             // Parse as JSON array to get individual item data
@@ -65,7 +92,7 @@ final class ShelfPersistenceService {
             
             for (index, jsonItem) in jsonArray.enumerated() {
                 do {
-                    let itemData = try JSONSerialization.data(withJSONObject: jsonItem)
+                    let itemData = try JSONSerialization.data(withJSONObject: jsonItem, options: .fragmentsAllowed)
                     let item = try decoder.decode(ShelfItem.self, from: itemData)
                     validItems.append(item)
                 } catch {
@@ -85,12 +112,59 @@ final class ShelfPersistenceService {
         }
     }
 
-    func save(_ items: [ShelfItem]) {
+    func save(_ items: [ShelfItem], removing removed: [ShelfItem] = []) {
+        queue.async {
+            self.pending = items
+            self.cleanup.append(contentsOf: removed.filter(\.isTemporary))
+            self.retries = 0
+            self.schedule(after: .milliseconds(250))
+        }
+    }
+
+    // A fixed window also bounds the delay during a continuous stream of changes.
+    private func schedule(after delay: DispatchTimeInterval) {
+        guard !scheduled else { return }
+        scheduled = true
+        queue.asyncAfter(deadline: .now() + delay) {
+            self.scheduled = false
+            self.commit()
+        }
+    }
+
+    func flush() {
+        queue.sync { commit() }
+    }
+
+    private func commit() {
+        guard let items = pending, !readFailed else { return }
         do {
             let data = try encoder.encode(items)
-            try data.write(to: fileURL, options: Data.WritingOptions.atomic)
+            if needsBackup {
+                try FileManager.default.copyItem(at: fileURL,
+                    to: fileURL.appendingPathExtension("recovery-\(UUID().uuidString)"))
+                needsBackup = false
+            }
+            try data.write(to: fileURL, options: .atomic)
+            pending = nil
+            if !cleanup.isEmpty {
+                let candidates = cleanup
+                cleanup.removeAll()
+                DispatchQueue.main.async {
+                    // Recheck the current shelf in case an item was re-added during the write.
+                    let live = ShelfStateViewModel.shared.items
+                    let ids = Set(live.map(\.id))
+                    let keys = Set(live.map(\.identityKey))
+                    for item in candidates where !ids.contains(item.id) && !keys.contains(item.identityKey) {
+                        item.cleanupStoredData()
+                    }
+                }
+            }
         } catch {
-            print("Failed to save shelf items: \(error.localizedDescription)")
+            NSLog("Shelf save failed: %@", error.localizedDescription)
+            if retries < 2 {
+                retries += 1
+                schedule(after: .seconds(retries))
+            }
         }
     }
 }

@@ -27,9 +27,11 @@ import AppKit
 final class ShelfStateViewModel: ObservableObject {
     static let shared = ShelfStateViewModel()
 
+    private var removedItems: [ShelfItem] = []
     @Published private(set) var items: [ShelfItem] = [] {
         didSet {
-            ShelfPersistenceService.shared.save(items)
+            ShelfPersistenceService.shared.save(items, removing: removedItems)
+            removedItems.removeAll()
             ShelfSelectionModel.shared.reconcileSelection(with: items)
         }
     }
@@ -131,7 +133,8 @@ final class ShelfStateViewModel: ObservableObject {
     }
 
     func remove(_ item: ShelfItem) {
-        item.cleanupStoredData()
+        guard let existing = items.first(where: { $0.id == item.id }) else { return }
+        removedItems = [existing]
         items.removeAll { $0.id == item.id }
         invalidateURLCache()
         ExtensionRPCServer.shared.notifyShelfItemsChanged(itemIDs: [item.id.uuidString], action: "removed")
@@ -182,8 +185,8 @@ final class ShelfStateViewModel: ObservableObject {
             // batch costs a single save instead of two per item.
             var updated = self.items
             var changed = false
-            for (itemID, update) in updates {
-                guard let idx = updated.firstIndex(where: { $0.id == itemID }),
+            for idx in updated.indices {
+                guard let update = updates[updated[idx].id],
                       case .file(let current) = updated[idx].kind else { continue }
                 // Revalidated after the suspension above, not just at schedule
                 // time: the item may have been renamed while this was queued, in
@@ -216,21 +219,22 @@ final class ShelfStateViewModel: ObservableObject {
     func cleanupInvalidItems() {
         Task { [weak self] in
             guard let self else { return }
-            var keep: [ShelfItem] = []
+            var invalid: [ShelfItem.ID: Data] = [:]
             for item in self.items {
-                switch item.kind {
-                case .file(let data):
-                    let bookmark = Bookmark(data: data)
-                    if await bookmark.validate() {
-                        keep.append(item)
-                    } else {
-                        item.cleanupStoredData()
-                    }
-                default:
-                    keep.append(item)
-                }
+                guard case .file(let data) = item.kind else { continue }
+                if !(await Bookmark(data: data).validate()) { invalid[item.id] = data }
             }
-            await MainActor.run { self.items = keep }
+            // The shelf may have changed while validation was suspended.
+            guard !invalid.isEmpty else { return }
+            let removed = self.items.filter { item in
+                guard case .file(let data) = item.kind else { return false }
+                return invalid[item.id] == data
+            }
+            guard !removed.isEmpty else { return }
+            let ids = Set(removed.map(\.id))
+            self.removedItems = removed
+            self.items.removeAll { ids.contains($0.id) }
+            self.invalidateURLCache()
         }
     }
 

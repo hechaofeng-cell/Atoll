@@ -4679,8 +4679,11 @@ struct LiveActivitiesSettings: View {
                 Defaults.Toggle(key: .codexTaskCompletionSound) {
                     Text("Play Sound On Completion")
                 }
-                .disabled(!showCodexTaskIndicator)
                 .settingsHighlight(id: highlightID("Play Sound On Completion"))
+
+                Defaults.Toggle(key: .codexDesktopNotifications) {
+                    Text("Codex 桌面完成通知")
+                }
 
                 CodexWatchNotificationSettings()
                     .settingsHighlight(id: highlightID("iPhone / Apple Watch 完成提醒"))
@@ -8727,7 +8730,6 @@ struct ClipboardSettings: View {
 }
 
 struct ScreenAssistantSettings: View {
-    @ObservedObject var screenAssistantManager = ScreenAssistantManager.shared
     @Default(.enableScreenAssistant) var enableScreenAssistant
     @Default(.screenAssistantDisplayMode) var screenAssistantDisplayMode
     @Default(.geminiApiKey) var geminiApiKey
@@ -8818,19 +8820,7 @@ struct ScreenAssistantSettings: View {
                     }
                     .settingsHighlight(id: highlightID("Display Mode"))
 
-                    HStack {
-                        Text("Attached Files")
-                        Spacer()
-                        Text("\(screenAssistantManager.attachedFiles.count)")
-                            .foregroundColor(.secondary)
-                    }
-
-                    HStack {
-                        Text("Recording Status")
-                        Spacer()
-                        Text(screenAssistantManager.isRecording ? "Recording" : "Ready")
-                            .foregroundColor(screenAssistantManager.isRecording ? .red : .secondary)
-                    }
+                    AssistantFileStatus()
                 } header: {
                     Text("Configuration")
                 } footer: {
@@ -8842,48 +8832,77 @@ struct ScreenAssistantSettings: View {
                     }
                 }
 
-                Section {
-                    Button("Clear All Files") {
-                        screenAssistantManager.clearAllFiles()
-                    }
-                    .foregroundColor(.red)
-                    .disabled(screenAssistantManager.attachedFiles.isEmpty)
-                } header: {
-                    Text("Actions")
-                } footer: {
-                    Text("Clear all files removes all attached files and audio recordings. This action is permanent.")
-                }
-
-                if !screenAssistantManager.attachedFiles.isEmpty {
-                    Section {
-                        ForEach(screenAssistantManager.attachedFiles) { file in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Image(systemName: file.type.iconName)
-                                        .foregroundColor(.blue)
-                                        .frame(width: 16)
-                                    Text(file.type.displayName)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                    Spacer()
-                                    Text(timeAgoString(from: file.timestamp))
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                }
-                                Text(file.name)
-                                    .font(.system(.body, design: .monospaced))
-                                    .lineLimit(2)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    } header: {
-                        Text("Attached Files")
-                    }
-                }
+                AssistantFileActions()
             }
         }
         .formStyle(.grouped)
         .navigationTitle("Screen Assistant")
+    }
+
+}
+
+private struct AssistantFileStatus: View {
+    @ObservedObject private var screenAssistantManager = ScreenAssistantManager.shared
+
+    var body: some View {
+        HStack {
+            Text("Attached Files")
+            Spacer()
+            Text("\(screenAssistantManager.attachedFiles.count)")
+                .foregroundColor(.secondary)
+        }
+
+        HStack {
+            Text("Recording Status")
+            Spacer()
+            Text(screenAssistantManager.isRecording ? "Recording" : "Ready")
+                .foregroundColor(screenAssistantManager.isRecording ? .red : .secondary)
+        }
+    }
+}
+
+private struct AssistantFileActions: View {
+    @ObservedObject private var screenAssistantManager = ScreenAssistantManager.shared
+
+    var body: some View {
+        Section {
+            Button("Clear All Files") {
+                screenAssistantManager.clearAllFiles()
+            }
+            .foregroundColor(.red)
+            .disabled(screenAssistantManager.attachedFiles.isEmpty)
+        } header: {
+            Text("Actions")
+        } footer: {
+            Text("Clear all files removes all attached files and audio recordings. This action is permanent.")
+        }
+
+        if !screenAssistantManager.attachedFiles.isEmpty {
+            Section {
+                ForEach(screenAssistantManager.attachedFiles) { file in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Image(systemName: file.type.iconName)
+                                .foregroundColor(.blue)
+                                .frame(width: 16)
+                            Text(file.type.displayName)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Text(timeAgoString(from: file.timestamp))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Text(file.name)
+                            .font(.system(.body, design: .monospaced))
+                            .lineLimit(2)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("Attached Files")
+            }
+        }
     }
 
     private func timeAgoString(from date: Date) -> String {

@@ -33,8 +33,32 @@ struct SwitcherWindow: Identifiable {
     var isApplicationOnly = false
 }
 
+/// Only the expensive fallback is throttled. The published AX window list
+/// remains authoritative on every refresh, including during the retry window.
+struct SwitcherRetryPolicy {
+    struct Key: Hashable {
+        let pid: pid_t
+        let id: CGWindowID
+    }
+    private var retryAfter: [Key: TimeInterval] = [:]
+
+    mutating func prune(liveIDs: Set<CGWindowID>, now: TimeInterval) {
+        retryAfter = retryAfter.filter { liveIDs.contains($0.key.id) && $0.value > now }
+    }
+
+    func eligible(pid: pid_t, id: CGWindowID, now: TimeInterval) -> Bool {
+        (retryAfter[Key(pid: pid, id: id)] ?? 0) <= now
+    }
+
+    mutating func missed(pid: pid_t, ids: Set<CGWindowID>, now: TimeInterval) {
+        for id in ids { retryAfter[Key(pid: pid, id: id)] = now + 8 }
+    }
+}
+
 enum WindowSwitcherCatalog {
-    static func windows(applications: [SwitcherApplication], frontmostPID: pid_t?) -> [SwitcherWindow] {
+    static func windows(applications: [SwitcherApplication], frontmostPID: pid_t?,
+                        previous: [SwitcherWindow], retry: SwitcherRetryPolicy,
+                        interactive: Bool) -> ([SwitcherWindow], SwitcherRetryPolicy) {
         let infos = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let ids = infos.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
         let ranks = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
@@ -45,6 +69,15 @@ enum WindowSwitcherCatalog {
             return (id, frame)
         }, uniquingKeysWith: { first, _ in first })
         let rawRows = WindowSwitcherWindowServer.snapshot(ids: ids, bounds: bounds)
+        let rowsByPID = Dictionary(grouping: rawRows.values, by: \.pid)
+        let previousByPID = Dictionary(grouping: previous, by: \.pid)
+        let infoByID = Dictionary(infos.compactMap { info -> (CGWindowID, [String: Any])? in
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID else { return nil }
+            return (id, info)
+        }, uniquingKeysWith: { first, _ in first })
+        let now = ProcessInfo.processInfo.systemUptime
+        var nextRetry = retry
+        nextRetry.prune(liveIDs: Set(ids), now: now)
         let lock = NSLock()
         var windows: [SwitcherWindow] = []
         let queue = OperationQueue()
@@ -55,8 +88,7 @@ enum WindowSwitcherCatalog {
                 let isAtoll = application.pid == ProcessInfo.processInfo.processIdentifier
                 let app = AXUIElementCreateApplication(application.pid)
                 AXUIElementSetMessagingTimeout(app, 0.2)
-                let rows = rawRows.values.filter { raw in
-                    raw.pid == application.pid &&
+                let rows = (rowsByPID[application.pid] ?? []).filter { raw in
                     SwitcherWindowAdmissionResolver.shouldAcquireSemantics(SwitcherPhysicalSurface(raw)) &&
                     !WindowSwitcherWindowServer.isPhantom(raw, appHidden: application.isHidden) &&
                     (!isAtoll || (raw.level == 0 && SwitcherWsWindowState.isVisible(raw)))
@@ -72,7 +104,26 @@ enum WindowSwitcherCatalog {
                 })
                 // AltTab's bounded remote-token pass covers windows omitted by
                 // kAXWindows (other Spaces and inactive applications).
-                if !isAtoll { elements += acquireMissing(pid: application.pid, ids: wanted.subtracting(known)) }
+                if !isAtoll {
+                    var missing = wanted.subtracting(known)
+                    for cached in previousByPID[application.pid] ?? [] where missing.contains(cached.id) {
+                        guard let element = cached.element else { continue }
+                        var id: CGWindowID = 0
+                        guard switcherWindowID(element, &id) == .success, id == cached.id else { continue }
+                        elements.append(element)
+                        missing.remove(id)
+                    }
+                    let candidates = missing.filter {
+                        interactive || retry.eligible(pid: application.pid, id: $0, now: now)
+                    }
+                    if !candidates.isEmpty {
+                        let recovered = acquireMissing(pid: application.pid, ids: candidates)
+                        elements += recovered.elements
+                        lock.lock()
+                        nextRetry.missed(pid: application.pid, ids: recovered.remaining, now: now)
+                        lock.unlock()
+                    }
+                }
                 var seen = Set<CGWindowID>()
                 var found: [SwitcherWindow] = []
                 for element in elements {
@@ -84,7 +135,7 @@ enum WindowSwitcherCatalog {
                         let raw: SwitcherWsRawWindow
                         if let row = rawRows[id] { raw = row }
                         else {
-                            guard let info = infos.first(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == id }) else { return nil }
+                            guard let info = infoByID[id] else { return nil }
                             raw = SwitcherWsRawWindow(wid: id, pid: application.pid,
                                 attributes: (info[kCGWindowIsOnscreen as String] as? Bool) == true ? 2 : 0,
                                 level: info[kCGWindowLayer as String] as? Int32 ?? 0, spaceTypeMask: 0,
@@ -119,7 +170,7 @@ enum WindowSwitcherCatalog {
             }
         }
         queue.waitUntilAllOperationsAreFinished()
-        return windows.sorted { lhs, rhs in
+        let ordered = windows.sorted { lhs, rhs in
             if lhs.isApplicationOnly != rhs.isApplicationOnly { return !lhs.isApplicationOnly }
             let l = ranks[lhs.id] ?? Int.max
             let r = ranks[rhs.id] ?? Int.max
@@ -127,6 +178,7 @@ enum WindowSwitcherCatalog {
             if (lhs.pid == frontmostPID) != (rhs.pid == frontmostPID) { return lhs.pid == frontmostPID }
             return lhs.id < rhs.id
         }
+        return (ordered, nextRetry)
     }
 
     /// AltTab trims the OS-supplied padding so a 56 pt icon really fills 56 pt.
@@ -152,10 +204,10 @@ enum WindowSwitcherCatalog {
         return windows
     }
 
-    private static func acquireMissing(pid: pid_t, ids: Set<CGWindowID>) -> [AXUIElement] {
-        guard !ids.isEmpty, let token = CFDataCreateMutable(kCFAllocatorDefault, 20) else { return [] }
+    private static func acquireMissing(pid: pid_t, ids: Set<CGWindowID>) -> (elements: [AXUIElement], remaining: Set<CGWindowID>) {
+        guard !ids.isEmpty, let token = CFDataCreateMutable(kCFAllocatorDefault, 20) else { return ([], ids) }
         CFDataSetLength(token, 20)
-        guard let bytes = CFDataGetMutableBytePtr(token) else { return [] }
+        guard let bytes = CFDataGetMutableBytePtr(token) else { return ([], ids) }
         memset(bytes, 0, 20)
         var pidField = pid
         var magic = Int32(0x636f636f)
@@ -177,7 +229,7 @@ enum WindowSwitcherCatalog {
             remaining.remove(id)
             found.append(element)
         }
-        return found
+        return (found, remaining)
     }
 
     private static func onCorrectThread<T>(_ pid: pid_t, _ body: () -> T) -> T {

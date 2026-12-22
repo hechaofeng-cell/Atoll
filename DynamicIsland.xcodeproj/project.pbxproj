@@ -37,6 +37,7 @@
 		9A7D1A012F90000200A71001 /* AudioTapTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A7D1A022F90000200A71002 /* AudioTapTests.swift */; };
 		A01BARK00000000000000001 /* BarkPushRequestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01BARK00000000000000002 /* BarkPushRequestTests.swift */; };
 		A01C0DE00000000000000001 /* CodexTaskLogStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01C0DE00000000000000002 /* CodexTaskLogStateTests.swift */; };
+		B022C0DE0000000000000001 /* PerformanceRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B022C0DE0000000000000002 /* PerformanceRegressionTests.swift */; };
 		A01C0DE00000000000000003 /* CodexDailyUsageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01C0DE00000000000000004 /* CodexDailyUsageTests.swift */; };
 		A1B2C3D40000000000000001 /* LyricsMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000002 /* LyricsMetadataTests.swift */; };
 		A1B2C3D40000000000000003 /* NetEaseLyricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000004 /* NetEaseLyricsTests.swift */; };
@@ -110,6 +111,7 @@
 		9A7D1A022F90000200A71002 /* AudioTapTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AudioTapTests.swift; sourceTree = "<group>"; };
 		A01BARK00000000000000002 /* BarkPushRequestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BarkPushRequestTests.swift; sourceTree = "<group>"; };
 		A01C0DE00000000000000002 /* CodexTaskLogStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexTaskLogStateTests.swift; sourceTree = "<group>"; };
+		B022C0DE0000000000000002 /* PerformanceRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceRegressionTests.swift; sourceTree = "<group>"; };
 		A01C0DE00000000000000004 /* CodexDailyUsageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexDailyUsageTests.swift; sourceTree = "<group>"; };
 		A058D80A7EF44593B0F24EB7 /* DynamicIslandUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = DynamicIslandUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A1B2C3D40000000000000002 /* LyricsMetadataTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = LyricsMetadataTests.swift; sourceTree = "<group>"; };
@@ -247,6 +249,7 @@
 				D1A2B3C4D5E6F70819AB2C4E /* SystemHUDPlacementTests.swift */,
 				E1F2A3B4C5D6E7F8A9B0C1D2 /* JSONLUsageParserTests.swift */,
 				A01C0DE00000000000000002 /* CodexTaskLogStateTests.swift */,
+				B022C0DE0000000000000002 /* PerformanceRegressionTests.swift */,
 				A01C0DE00000000000000004 /* CodexDailyUsageTests.swift */,
 				A01BARK00000000000000002 /* BarkPushRequestTests.swift */,
 				A017AB000000000000000002 /* WindowSwitcherSelectionTests.swift */,
@@ -540,6 +543,7 @@
 				D1A2B3C4D5E6F70819AB2C4D /* SystemHUDPlacementTests.swift in Sources */,
 				F1E2D3C4B5A6E7F8A9B0C1D2 /* JSONLUsageParserTests.swift in Sources */,
 				A01C0DE00000000000000001 /* CodexTaskLogStateTests.swift in Sources */,
+				B022C0DE0000000000000001 /* PerformanceRegressionTests.swift in Sources */,
 				A01C0DE00000000000000003 /* CodexDailyUsageTests.swift in Sources */,
 				A01BARK00000000000000001 /* BarkPushRequestTests.swift in Sources */,
 				A017AB000000000000000001 /* WindowSwitcherSelectionTests.swift in Sources */,

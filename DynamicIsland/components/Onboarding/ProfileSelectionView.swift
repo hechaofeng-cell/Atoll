@@ -211,7 +211,6 @@ func applyProfileSettings(_ profiles: Set<String>) {
         Defaults[.enableStatsFeature] = true
         Defaults[.enableTerminalFeature] = true
         Defaults[.enableTimerFeature] = true
-        Defaults[.enableScreenAssistant] = true
         Defaults[.showMirror] = false
         Defaults[.enableMinimalisticUI] = false
     }

@@ -279,6 +279,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        CodexTaskObserver.shared.stop()
+        ShelfPersistenceService.shared.flush()
         WindowSwitcherManager.shared.stop()
         let userInfo: [String: Any] = [
             AtollDistributedNotifications.UserInfoKey.sourcePID: NSNumber(value: ProcessInfo.processInfo.processIdentifier)
@@ -855,6 +857,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }.store(in: &cancellables)
 
+        if !AppRuntimeEnvironment.isUITesting && NSClassFromString("XCTestCase") == nil {
+            CodexTaskObserver.shared.syncMonitoring()
+            for key in [Defaults.Keys.showCodexTaskIndicator, .codexTaskCompletionSound,
+                        .codexWatchNotifications, .codexDesktopNotifications] {
+                Defaults.publisher(key, options: [])
+                    .receive(on: DispatchQueue.main)
+                    .sink { _ in CodexTaskObserver.shared.syncMonitoring() }
+                    .store(in: &cancellables)
+            }
+        }
+
         CodexTaskObserver.shared.$isTaskRunning
             .combineLatest(CodexTaskObserver.shared.$isCompletionFlashing)
             .sink { [weak self] _ in
@@ -1404,45 +1417,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             
             Task.detached(priority: .utility) {
                 do {
-                    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                    
-                    let logsFile = tempDir.appendingPathComponent("app_logs.txt")
-                    let logProcess = Process()
-                    logProcess.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-                    logProcess.arguments = ["show", "--predicate", "subsystem == 'com.Ebullioscopic.Atoll' OR subsystem == 'com.Ebullioscopic.Atoll.dev'", "--info", "--debug", "--last", "2d"]
-                    
-                    let pipe = Pipe()
-                    logProcess.standardOutput = pipe
-                    try logProcess.run()
-                    logProcess.waitUntilExit()
-                    
-                    let logData = pipe.fileHandleForReading.readDataToEndOfFile()
-                    try logData.write(to: logsFile)
-                    
-                    let diagDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/DiagnosticReports")
-                    let allFiles = (try? FileManager.default.contentsOfDirectory(at: diagDir, includingPropertiesForKeys: nil)) ?? []
-                    for file in allFiles where file.lastPathComponent.contains("Atoll") {
-                        try? FileManager.default.copyItem(at: file, to: tempDir.appendingPathComponent(file.lastPathComponent))
-                    }
-                    
-                    let sysDiagDir = URL(fileURLWithPath: "/Library/Logs/DiagnosticReports")
-                    let sysFiles = (try? FileManager.default.contentsOfDirectory(at: sysDiagDir, includingPropertiesForKeys: nil)) ?? []
-                    for file in sysFiles where file.lastPathComponent.contains("Atoll") {
-                        try? FileManager.default.copyItem(at: file, to: tempDir.appendingPathComponent(file.lastPathComponent))
-                    }
-                    
-                    let zipProcess = Process()
-                    zipProcess.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-                    zipProcess.currentDirectoryURL = tempDir
-                    let items = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
-                    zipProcess.arguments = ["-r", url.path] + items
-                    
-                    try zipProcess.run()
-                    zipProcess.waitUntilExit()
-                    
-                    try? FileManager.default.removeItem(at: tempDir)
-                    
+                    try DiagnosticsExporter.export(to: url)
                     DispatchQueue.main.async {
                         let alert = NSAlert()
                         alert.messageText = String(localized: "Logs Exported")

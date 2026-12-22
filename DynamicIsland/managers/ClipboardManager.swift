@@ -391,23 +391,31 @@ class ClipboardManager: ObservableObject {
     /// Reads every history image into the in-memory store so the entries keep
     /// rendering and re-copying after their files are deleted.
     private func retainImagesInMemory() {
-        for item in clipboardHistory {
+        var updated = clipboardHistory
+        for index in updated.indices {
+            let item = updated[index]
             guard item.imageFileName != nil, let data = item.getImageData() else { continue }
             ClipboardItem.storeInMemoryImage(data, for: item.id)
+            updated[index].imageFileName = nil
         }
+        clipboardHistory = updated
     }
 
     /// Gives session-only images a file on disk, so turning persistence back on
     /// keeps the images the current session captured rather than restoring
     /// entries whose picture is gone.
     private func persistInMemoryImages() {
-        for index in clipboardHistory.indices where clipboardHistory[index].imageFileName == nil {
-            clipboardHistory[index].imageFileName = persistImageFile(for: clipboardHistory[index].id)
+        func restored(_ items: [ClipboardItem]) -> [ClipboardItem] {
+            items.map { item in
+                var result = item
+                if item.type == .image && item.imageFileName == nil {
+                    result.imageFileName = persistImageFile(for: item.id)
+                }
+                return result
+            }
         }
-
-        for index in pinnedItems.indices where pinnedItems[index].imageFileName == nil {
-            pinnedItems[index].imageFileName = persistImageFile(for: pinnedItems[index].id)
-        }
+        clipboardHistory = restored(clipboardHistory)
+        pinnedItems = restored(pinnedItems)
     }
 
     /// Deletes image files written while persistence was on, so turning the
@@ -415,6 +423,7 @@ class ClipboardManager: ObservableObject {
     /// pinned items are kept: pinning is an explicit request to keep something,
     /// and this setting is about history.
     private func removeUnpinnedImageFiles() {
+        guard Self.storedPinnedImageFileNames() != nil else { return }
         ClipboardManager.removeUnpinnedImageFiles(
             keeping: Set(pinnedItems.compactMap { $0.imageFileName })
         )
@@ -432,7 +441,8 @@ class ClipboardManager: ObservableObject {
         // separate PNGs, and this runs at launch precisely because the manager
         // is lazy -- so nothing else was going to delete them either, and the
         // pictures a user asked not to keep sat in Documents all session.
-        removeUnpinnedImageFiles(keeping: storedPinnedImageFileNames())
+        guard let keep = storedPinnedImageFileNames() else { return }
+        removeUnpinnedImageFiles(keeping: keep)
     }
 
     /// The image files the *saved* pinned items refer to.
@@ -440,10 +450,12 @@ class ClipboardManager: ObservableObject {
     /// Read from disk rather than from `pinnedItems`, because the purge above
     /// runs before there is a manager to ask -- which is the whole reason it
     /// is a launch step.
-    private static func storedPinnedImageFileNames() -> Set<String> {
-        guard let data = UserDefaults.standard.data(forKey: "ClipboardPinnedItems"),
+    static func storedPinnedImageFileNames(defaults: UserDefaults = .standard) -> Set<String>? {
+        guard let value = defaults.object(forKey: "ClipboardPinnedItems") else { return [] }
+        guard let data = value as? Data,
               let pinned = try? JSONDecoder().decode([ClipboardItem].self, from: data) else {
-            return []
+            NSLog("Clipboard favorites unreadable; skipping image cleanup")
+            return nil
         }
         return Set(pinned.compactMap { $0.imageFileName })
     }
@@ -622,28 +634,18 @@ class ClipboardManager: ObservableObject {
     }
 
     func pinItem(_ item: ClipboardItem) {
-        // Update the item to be pinned
+        guard !pinnedItems.contains(where: { $0.id == item.id }) else { return }
         var pinnedItem = item
         pinnedItem.isPinned = true
-        
-        // Remove from regular history if it exists there
-        clipboardHistory.removeAll { $0.id == item.id }
-        
-        // Add to pinned items if not already there
-        if !pinnedItems.contains(where: { $0.id == item.id }) {
-            // While history is not being saved an image lives only in memory,
-            // with no file behind it -- but the pinned record about to be
-            // written names a file, and a restart would restore a pinned
-            // entry with no picture in it. Pinning is a request to keep this
-            // one thing, so this one image gets a file. The rest of the
-            // session-only history stays in memory, since none of it was
-            // asked to be kept.
-            if pinnedItem.type == .image, pinnedItem.imageFileName == nil {
-                pinnedItem.imageFileName = persistImageFile(for: pinnedItem.id)
+        if pinnedItem.type == .image && pinnedItem.imageFileName == nil {
+            guard let name = persistImageFile(for: pinnedItem.id) else {
+                NSSound.beep()
+                return
             }
-            pinnedItems.append(pinnedItem)
+            pinnedItem.imageFileName = name
         }
-        
+        pinnedItems.append(pinnedItem)
+        clipboardHistory.removeAll { $0.id == item.id }
         saveHistoryToDefaults()
         savePinnedItemsToDefaults()
     }
@@ -655,7 +657,7 @@ class ClipboardManager: ObservableObject {
         let name = "clipboard_image_\(UUID().uuidString).png"
         let url = ClipboardManager.clipboardDataDirectory.appendingPathComponent(name)
         do {
-            try data.write(to: url)
+            try data.write(to: url, options: .atomic)
             return name
         } catch {
             print("Failed to persist clipboard image: \(error)")
@@ -804,6 +806,7 @@ class ClipboardManager: ObservableObject {
 
     // Clean up old image files that are no longer referenced
     private func cleanupOldFiles() {
+        guard Self.storedPinnedImageFileNames() != nil else { return }
         guard let files = try? FileManager.default.contentsOfDirectory(at: ClipboardManager.clipboardDataDirectory, includingPropertiesForKeys: nil) else { return }
         
         // Pinned items live in the same directory; leaving them out here

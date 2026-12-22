@@ -1200,6 +1200,7 @@ extension Defaults.Keys {
 
     // MARK: Codex task indicator
     /// Shows a breathing dot on the collapsed notch while a Codex task runs.
+    static let codexDesktopNotifications = Key<Bool>("codexDesktopNotifications", default: true)
     static let showCodexTaskIndicator = Key<Bool>("showCodexTaskIndicator", default: true)
     /// Remote machines to poll over SSH, comma separated (e.g. "hcf@192.168.2.59").
     /// Needs passwordless SSH. Empty means local-only.
@@ -1390,7 +1391,7 @@ extension Defaults.Keys {
     static let clipboardDisplayMode = Key<ClipboardDisplayMode>("clipboardDisplayMode", default: .panel)
     
     // MARK: Screen Assistant Feature
-    static let enableScreenAssistant = Key<Bool>("enableScreenAssistant", default: true)
+    static let enableScreenAssistant = Key<Bool>("enableScreenAssistant", default: false)
     static let screenAssistantDisplayMode = Key<ScreenAssistantDisplayMode>("screenAssistantDisplayMode", default: .panel)
     static let geminiApiKey = Key<String>("geminiApiKey", default: "")
     static let openaiApiKey = Key<String>("openaiApiKey", default: "")
